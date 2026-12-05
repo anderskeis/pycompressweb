@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 import uuid
 import zipfile
@@ -282,6 +283,130 @@ class MultiBatchUploadTests(unittest.TestCase):
             content_type='multipart/form-data',
         )
         self.assertEqual(missing_resp.status_code, 404)
+
+    def test_concurrent_overlapping_appends_do_not_overwrite_outputs(self):
+        # Create session first with a seed image
+        init_resp = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'output_format': 'jpeg',
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'seed.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(init_resp.status_code, 200)
+        session_id = init_resp.get_json()['session_id']
+
+        entered_first = threading.Event()
+        release_first = threading.Event()
+        real_compress = app_module.compress_to_target_size
+        call_lock = threading.Lock()
+        first_call = [True]
+
+        def synchronized_compress(*args, **kwargs):
+            is_first = False
+            with call_lock:
+                if first_call[0]:
+                    first_call[0] = False
+                    is_first = True
+            if is_first:
+                entered_first.set()
+                release_first.wait(timeout=5)
+            return real_compress(*args, **kwargs)
+
+        responses = []
+
+        def upload_in_thread(img_bytes, filename):
+            client = app_module.app.test_client()
+            resp = client.post(
+                '/upload',
+                data={
+                    'target_kb': '100',
+                    'output_format': 'jpeg',
+                    'session_id': session_id,
+                    'files[]': [(io.BytesIO(img_bytes), filename)],
+                },
+                content_type='multipart/form-data',
+            )
+            responses.append((resp.status_code, resp.get_json()))
+
+        with mock.patch.object(app_module, 'compress_to_target_size', side_effect=synchronized_compress):
+            t1 = threading.Thread(target=upload_in_thread, args=(self.png_bytes, 'photo.png'))
+            t2 = threading.Thread(target=upload_in_thread, args=(self.jpg_bytes, 'photo.jpg'))
+            t1.start()
+            self.assertTrue(entered_first.wait(timeout=5))
+
+            # While t1 is mid-compression (after releasing _session_lock), start t2
+            t2.start()
+            t2.join(timeout=5)
+            release_first.set()
+            t1.join(timeout=5)
+
+        self.assertEqual(len(responses), 2)
+        for status, payload in responses:
+            self.assertEqual(status, 200)
+            self.assertEqual(payload['processed_count'], 1)
+
+        assigned_names = sorted(payload['results'][0]['filename'] for _, payload in responses)
+        self.assertEqual(assigned_names, ['photo.jpg', 'photo_1.jpg'])
+
+        out_dir = os.path.join(self.output_dir, session_id)
+        self.assertEqual(sorted(os.listdir(out_dir)), ['photo.jpg', 'photo_1.jpg', 'seed.jpg'])
+        for name in ('photo.jpg', 'photo_1.jpg', 'seed.jpg'):
+            self.assertGreater(os.path.getsize(os.path.join(out_dir, name)), 0)
+
+    def test_batch_mode_keeps_session_on_initial_decode_failures_while_legacy_returns_400(self):
+        # Legacy mode (no batch_mode): initial decode failure returns 400 and cleans up session
+        legacy_resp = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'files[]': [(io.BytesIO(b'not-an-image'), 'broken.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(legacy_resp.status_code, 400)
+        self.assertEqual(os.listdir(self.upload_dir), [])
+        self.assertEqual(os.listdir(self.output_dir), [])
+
+        # Multi-batch mode (batch_mode=1): Batch 1 with only decode failures returns 200 + session_id
+        b1 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'files[]': [(io.BytesIO(b'not-an-image'), 'broken.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(b1.status_code, 200)
+        d1 = b1.get_json()
+        session_id = d1['session_id']
+        self.assertEqual(d1['processed_count'], 0)
+        self.assertFalse(d1['results'][0]['success'])
+        # Ensure failed placeholder was removed from output_dir
+        self.assertEqual(os.listdir(os.path.join(self.output_dir, session_id)), [])
+
+        # Batch 2 succeeds using that session_id
+        b2 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'session_id': session_id,
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'valid.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(b2.status_code, 200)
+        self.assertEqual(b2.get_json()['processed_count'], 1)
+
+        zip_resp = self.client.get(f'/download/{session_id}')
+        self.assertEqual(zip_resp.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(zip_resp.get_data())) as zf:
+            self.assertEqual(zf.namelist(), ['valid.webp'])
+        zip_resp.close()
 
 
 if __name__ == '__main__':

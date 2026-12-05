@@ -1278,6 +1278,9 @@
         const MAX_CONCURRENT_THUMBNAILS = 4;
 
         let currentSessionId = null;
+        let sessionResults = [];
+        let resumeSessionOnCompress = false;
+        let resumedUploadedBytes = 0;
         let isCompressing = false;
 
         const MAX_SESSION_BYTES = {{ max_session_bytes | default(5368709120) }};
@@ -1472,10 +1475,11 @@
                 return;
             }
 
-            // Check total size against session limit
+            // Check total size against session limit (accounting for bytes already in a resumed session)
+            const reservedBytes = resumeSessionOnCompress ? resumedUploadedBytes : 0;
             const currentTotal = selectedFiles.reduce((sum, f) => sum + f.size, 0);
             const newTotal = validFiles.reduce((sum, f) => sum + f.size, 0);
-            if (currentTotal + newTotal > MAX_SESSION_BYTES) {
+            if (reservedBytes + currentTotal + newTotal > MAX_SESSION_BYTES) {
                 showError(`Total upload size would exceed ${formatLimitSize(MAX_SESSION_BYTES)} session limit. Please remove some files.`);
                 return;
             }
@@ -1586,7 +1590,8 @@
         }
 
         function updateTotalSizeBar() {
-            const totalBytes = selectedFiles.reduce((sum, f) => sum + f.size, 0);
+            const reservedBytes = resumeSessionOnCompress ? resumedUploadedBytes : 0;
+            const totalBytes = reservedBytes + selectedFiles.reduce((sum, f) => sum + f.size, 0);
             const pct = Math.min(100, (totalBytes / MAX_SESSION_BYTES) * 100);
             const isWarning = totalBytes > MAX_SESSION_BYTES * 0.9;
 
@@ -1599,12 +1604,18 @@
 
         function removeFile(index) {
             selectedFiles.splice(index, 1);
+            if (selectedFiles.length === 0) {
+                resumeSessionOnCompress = false;
+                resumedUploadedBytes = 0;
+            }
             updateFileList();
         }
 
         function clearAllFiles() {
             if (isCompressing) return;
             selectedFiles = [];
+            resumeSessionOnCompress = false;
+            resumedUploadedBytes = 0;
             fileInput.value = '';
             thumbnailQueue.length = 0;
             updateFileList();
@@ -1697,7 +1708,9 @@
                     if (xhr.status >= 200 && xhr.status < 300 && data) {
                         resolve(data);
                     } else {
-                        reject(new Error((data && data.error) || `Compression failed (HTTP ${xhr.status})`));
+                        const err = new Error((data && data.error) || `Compression failed (HTTP ${xhr.status})`);
+                        err.status = xhr.status;
+                        reject(err);
                     }
                 });
 
@@ -1740,10 +1753,12 @@
             const maxWidthVal = maxWidth.value;
             const exifModeVal = exifMode.value;
 
+            const resuming = resumeSessionOnCompress && Boolean(currentSessionId);
             let completedBytes = 0;
             let completedFiles = 0;
-            let activeSessionId = null;
-            const aggregatedResults = [];
+            let activeSessionId = resuming ? currentSessionId : null;
+            let priorUploadedBytes = resuming ? resumedUploadedBytes : 0;
+            const aggregatedResults = resuming ? [...sessionResults] : [];
 
             progressOverlay.classList.add('visible');
             updateProgress(2, `Preparing ${totalFilesCount} file${totalFilesCount > 1 ? 's' : ''}...`);
@@ -1766,6 +1781,7 @@
                     formData.append('max_width', maxWidthVal);
                     formData.append('min_quality', minQ);
                     formData.append('exif_mode', exifModeVal);
+                    formData.append('batch_mode', '1');
                     if (activeSessionId) {
                         formData.append('session_id', activeSessionId);
                     }
@@ -1784,9 +1800,11 @@
                     });
 
                     activeSessionId = data.session_id;
-                    if (Array.isArray(data.results)) {
-                        aggregatedResults.push(...data.results);
-                    }
+                    const batchResults = Array.isArray(data.results) ? data.results : [];
+                    aggregatedResults.push(...batchResults);
+                    priorUploadedBytes += batch.reduce((sum, file, idx) => (
+                        batchResults[idx] && batchResults[idx].success ? sum + file.size : sum
+                    ), 0);
                     completedBytes += batchBytes;
                     completedFiles += batch.length;
 
@@ -1794,23 +1812,54 @@
                     updateProgress(pct, `Processed ${completedFiles} of ${totalFilesCount} file${totalFilesCount > 1 ? 's' : ''}...`);
                 }
 
-                updateProgress(100, 'Done!');
-                currentSessionId = activeSessionId;
-                displayResults({ results: aggregatedResults });
+                const hasAnySuccess = aggregatedResults.some(r => r.success);
+                if (!hasAnySuccess) {
+                    if (activeSessionId) {
+                        fetch(`/cleanup/${activeSessionId}`, { method: 'POST' }).catch(() => {});
+                    }
+                    currentSessionId = null;
+                    sessionResults = [];
+                    resumeSessionOnCompress = false;
+                    resumedUploadedBytes = 0;
+                    resultsSection.classList.remove('visible');
+                    showError('No valid image files were processed.');
+                } else {
+                    updateProgress(100, 'Done!');
+                    currentSessionId = activeSessionId;
+                    sessionResults = aggregatedResults;
+                    resumeSessionOnCompress = false;
+                    resumedUploadedBytes = 0;
+                    displayResults({ results: sessionResults });
 
-                // Clear selected files
-                selectedFiles = [];
-                thumbnailQueue.length = 0;
-                updateFileList();
-                fileInput.value = '';
+                    // Clear selected files
+                    selectedFiles = [];
+                    thumbnailQueue.length = 0;
+                    updateFileList();
+                    fileInput.value = '';
+                }
 
             } catch (error) {
-                if (completedFiles > 0 && activeSessionId && aggregatedResults.length > 0) {
+                if (error.status === 404 && resuming) {
+                    currentSessionId = null;
+                    sessionResults = [];
+                    resumeSessionOnCompress = false;
+                    resumedUploadedBytes = 0;
+                    resultsSection.classList.remove('visible');
+                    showError('Previous session expired. Click Compress Images again to start a new session.');
+                } else if (activeSessionId && aggregatedResults.length > 0) {
+                    const hasAnySuccess = aggregatedResults.some(r => r.success);
                     currentSessionId = activeSessionId;
-                    displayResults({ results: aggregatedResults });
+                    sessionResults = aggregatedResults;
+                    resumeSessionOnCompress = true;
+                    resumedUploadedBytes = priorUploadedBytes;
+                    if (hasAnySuccess) {
+                        displayResults({ results: sessionResults });
+                    }
                     selectedFiles = filesToProcess.slice(completedFiles);
                     updateFileList();
-                    showError(`Processed ${completedFiles} of ${totalFilesCount} files before error: ${error.message}`);
+                    const processedSoFar = sessionResults.length;
+                    const totalOverall = sessionResults.length + selectedFiles.length;
+                    showError(`Processed ${processedSoFar} of ${totalOverall} files before error: ${error.message}`);
                 } else {
                     showError(error.message);
                 }
@@ -1848,6 +1897,7 @@
             document.getElementById('originalTotal').textContent = formatSizeKB(originalTotal);
             document.getElementById('compressedTotal').textContent = formatSizeKB(compressedTotal);
             document.getElementById('savedPercent').textContent = savedPercent + '%';
+            downloadBtn.disabled = successCount === 0;
 
             // Display individual results
             resultItems.innerHTML = data.results.map(result => {
@@ -1932,6 +1982,9 @@
 
             // Reset UI
             currentSessionId = null;
+            sessionResults = [];
+            resumeSessionOnCompress = false;
+            resumedUploadedBytes = 0;
             selectedFiles = [];
             fileThumbnails = new WeakMap();
             thumbnailQueue.length = 0;

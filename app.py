@@ -583,6 +583,7 @@ def upload_files():
     min_quality = _parse_int(request.form.get('min_quality'), default=DEFAULT_MIN_QUALITY)
     exif_mode = request.form.get('exif_mode', DEFAULT_EXIF_MODE)
     requested_session_id = (request.form.get('session_id') or '').strip()
+    batch_mode = request.form.get('batch_mode') == '1'
 
     if not target_kb or target_kb <= 0:
         logger.warning(f'Invalid target size requested: {target_kb}')
@@ -698,6 +699,10 @@ def upload_files():
             output_file = os.path.join(output_path, out_name)
 
             file.save(input_file)
+            # Persist a 0-byte placeholder at output_file while holding the session
+            # lock so concurrent appends see the reserved destination before compression finishes.
+            with open(output_file, 'wb'):
+                pass
             compress_jobs.append((input_file, target_kb, output_file, output_format, filename, original_filename))
 
         # Refresh folder timestamps so active multi-batch sessions don't expire mid-upload
@@ -706,13 +711,20 @@ def upload_files():
 
     def _compress_one(job):
         input_file, t_kb, output_file, out_fmt, filename, original_filename = job
+        out_name = os.path.basename(output_file)
+        temp_fd, temp_output_file = tempfile.mkstemp(
+            prefix='.tmp_out_', suffix=out_ext, dir=upload_path
+        )
+        os.close(temp_fd)
         try:
             compression_result = compress_to_target_size(
-                input_file, t_kb, output_file, out_fmt,
+                input_file, t_kb, temp_output_file, out_fmt,
                 max_edge=max_edge, min_quality=min_quality, exif_mode=exif_mode,
                 max_width=max_width,
             )
-            compression_result['filename'] = compression_result.get('output_filename', filename)
+            os.replace(temp_output_file, output_file)
+            compression_result['output_filename'] = out_name
+            compression_result['filename'] = out_name
             compression_result['original_filename'] = original_filename
             compression_result['success'] = True
             logger.info(f'Compressed {filename}: {compression_result["original_size_kb"]}KB → {compression_result["final_size_kb"]}KB '
@@ -721,11 +733,12 @@ def upload_files():
             return compression_result
         except Exception as e:
             logger.error(f'Failed to compress {filename}: {str(e)}')
-            # Clean up the uploaded file on failure to avoid disk waste
-            try:
-                os.remove(input_file)
-            except OSError:
-                pass
+            # Clean up uploaded source, temp output, and reserved placeholder on failure
+            for stale_path in (temp_output_file, input_file, output_file):
+                try:
+                    os.remove(stale_path)
+                except OSError:
+                    pass
             return {
                 'filename': filename,
                 'original_filename': original_filename,
@@ -744,8 +757,8 @@ def upload_files():
 
     processed_count = sum(1 for r in results if r.get('success'))
 
-    if processed_count == 0 and created_new_session:
-        # Cleanup empty session folders
+    if processed_count == 0 and created_new_session and not batch_mode:
+        # Legacy single-request callers: cleanup empty session folders and return 400
         shutil.rmtree(upload_path, ignore_errors=True)
         shutil.rmtree(output_path, ignore_errors=True)
         return jsonify({'error': 'No valid image files were processed'}), 400
@@ -801,7 +814,7 @@ def download_zip(session_id):
                 if filename.startswith('.'):
                     continue
                 file_path = os.path.join(output_path, filename)
-                if os.path.isfile(file_path):
+                if os.path.isfile(file_path) and os.path.getsize(file_path) > 0:
                     zip_file.write(file_path, filename)
 
         zip_tmp.seek(0)
@@ -838,7 +851,7 @@ def download_single(session_id, filename):
         logger.warning(f'Path traversal attempt in single download: {filename}')
         return jsonify({'error': 'Invalid filename'}), 400
 
-    if not os.path.isfile(file_path):
+    if not os.path.isfile(file_path) or os.path.getsize(file_path) == 0:
         return jsonify({'error': 'File not found'}), 404
 
     logger.info(f'Single file download: {filename} from session {session_id[:8]}')
