@@ -380,9 +380,16 @@
             box-shadow: 0 8px 16px rgba(16, 185, 129, 0.3);
         }
 
-        .btn-success:hover {
+        .btn-success:hover:not(:disabled) {
             transform: translateY(-2px);
             box-shadow: 0 12px 24px rgba(16, 185, 129, 0.4);
+        }
+
+        .btn-success:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+            transform: none;
+            box-shadow: none;
         }
 
         .btn-danger {
@@ -1279,6 +1286,7 @@
 
         let currentSessionId = null;
         let sessionResults = [];
+        let pendingBatches = [];
         let resumeSessionOnCompress = false;
         let resumedUploadedBytes = 0;
         let isCompressing = false;
@@ -1485,6 +1493,9 @@
             }
 
             selectedFiles = [...selectedFiles, ...validFiles];
+            if (resumeSessionOnCompress && pendingBatches.length > 0) {
+                pendingBatches.push(...buildUploadBatches(validFiles));
+            }
             updateFileList();
             hideError();
         }
@@ -1604,6 +1615,7 @@
 
         function removeFile(index) {
             selectedFiles.splice(index, 1);
+            pendingBatches = [];
             if (selectedFiles.length === 0) {
                 resumeSessionOnCompress = false;
                 resumedUploadedBytes = 0;
@@ -1614,6 +1626,7 @@
         function clearAllFiles() {
             if (isCompressing) return;
             selectedFiles = [];
+            pendingBatches = [];
             resumeSessionOnCompress = false;
             resumedUploadedBytes = 0;
             fileInput.value = '';
@@ -1662,6 +1675,18 @@
             }
         }
 
+        function generateUuid() {
+            if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+                return window.crypto.randomUUID();
+            }
+            const bytes = new Uint8Array(16);
+            window.crypto.getRandomValues(bytes);
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+            return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+        }
+
         function buildUploadBatches(files) {
             const batches = [];
             let currentBatch = [];
@@ -1673,7 +1698,7 @@
                 const exceedsFileCap = currentBatch.length >= BATCH_MAX_FILES;
 
                 if (exceedsTarget || exceedsRequestMax || exceedsFileCap) {
-                    batches.push(currentBatch);
+                    batches.push({ batchId: generateUuid(), files: currentBatch });
                     currentBatch = [];
                     currentBytes = 0;
                 }
@@ -1682,7 +1707,7 @@
             }
 
             if (currentBatch.length > 0) {
-                batches.push(currentBatch);
+                batches.push({ batchId: generateUuid(), files: currentBatch });
             }
             return batches;
         }
@@ -1744,8 +1769,11 @@
             isCompressing = true;
             compressBtn.disabled = true;
 
-            const filesToProcess = [...selectedFiles];
-            const batches = buildUploadBatches(filesToProcess);
+            const resuming = resumeSessionOnCompress && Boolean(currentSessionId);
+            const batches = (resuming && pendingBatches.length > 0)
+                ? pendingBatches
+                : buildUploadBatches([...selectedFiles]);
+            const filesToProcess = batches.flatMap(b => b.files);
             const totalFilesCount = filesToProcess.length;
             const totalBytes = Math.max(1, filesToProcess.reduce((sum, f) => sum + f.size, 0));
             const outFmt = outputFormat.value;
@@ -1753,9 +1781,9 @@
             const maxWidthVal = maxWidth.value;
             const exifModeVal = exifMode.value;
 
-            const resuming = resumeSessionOnCompress && Boolean(currentSessionId);
             let completedBytes = 0;
             let completedFiles = 0;
+            let failedBatchIndex = 0;
             let activeSessionId = resuming ? currentSessionId : null;
             let priorUploadedBytes = resuming ? resumedUploadedBytes : 0;
             const aggregatedResults = resuming ? [...sessionResults] : [];
@@ -1766,7 +1794,9 @@
 
             try {
                 for (let i = 0; i < batches.length; i++) {
-                    const batch = batches[i];
+                    failedBatchIndex = i;
+                    const batchObj = batches[i];
+                    const batch = batchObj.files;
                     const batchBytes = batch.reduce((sum, f) => sum + f.size, 0);
                     const batchPrefix = batches.length > 1 ? `Batch ${i + 1} of ${batches.length} • ` : '';
                     const fileWord = `file${batch.length > 1 ? 's' : ''}`;
@@ -1782,6 +1812,7 @@
                     formData.append('min_quality', minQ);
                     formData.append('exif_mode', exifModeVal);
                     formData.append('batch_mode', '1');
+                    formData.append('batch_id', batchObj.batchId);
                     if (activeSessionId) {
                         formData.append('session_id', activeSessionId);
                     }
@@ -1802,9 +1833,9 @@
                     activeSessionId = data.session_id;
                     const batchResults = Array.isArray(data.results) ? data.results : [];
                     aggregatedResults.push(...batchResults);
-                    priorUploadedBytes += batch.reduce((sum, file, idx) => (
-                        batchResults[idx] && batchResults[idx].success ? sum + file.size : sum
-                    ), 0);
+                    if (typeof data.session_used_bytes === 'number') {
+                        priorUploadedBytes = data.session_used_bytes;
+                    }
                     completedBytes += batchBytes;
                     completedFiles += batch.length;
 
@@ -1819,6 +1850,7 @@
                     }
                     currentSessionId = null;
                     sessionResults = [];
+                    pendingBatches = [];
                     resumeSessionOnCompress = false;
                     resumedUploadedBytes = 0;
                     resultsSection.classList.remove('visible');
@@ -1827,6 +1859,7 @@
                     updateProgress(100, 'Done!');
                     currentSessionId = activeSessionId;
                     sessionResults = aggregatedResults;
+                    pendingBatches = [];
                     resumeSessionOnCompress = false;
                     resumedUploadedBytes = 0;
                     displayResults({ results: sessionResults });
@@ -1842,25 +1875,25 @@
                 if (error.status === 404 && resuming) {
                     currentSessionId = null;
                     sessionResults = [];
+                    pendingBatches = [];
                     resumeSessionOnCompress = false;
                     resumedUploadedBytes = 0;
                     resultsSection.classList.remove('visible');
                     showError('Previous session expired. Click Compress Images again to start a new session.');
                 } else if (activeSessionId && aggregatedResults.length > 0) {
-                    const hasAnySuccess = aggregatedResults.some(r => r.success);
                     currentSessionId = activeSessionId;
                     sessionResults = aggregatedResults;
+                    pendingBatches = batches.slice(failedBatchIndex);
                     resumeSessionOnCompress = true;
                     resumedUploadedBytes = priorUploadedBytes;
-                    if (hasAnySuccess) {
-                        displayResults({ results: sessionResults });
-                    }
-                    selectedFiles = filesToProcess.slice(completedFiles);
+                    displayResults({ results: sessionResults });
+                    selectedFiles = pendingBatches.flatMap(b => b.files);
                     updateFileList();
                     const processedSoFar = sessionResults.length;
                     const totalOverall = sessionResults.length + selectedFiles.length;
                     showError(`Processed ${processedSoFar} of ${totalOverall} files before error: ${error.message}`);
                 } else {
+                    pendingBatches = [];
                     showError(error.message);
                 }
             } finally {
@@ -1983,6 +2016,7 @@
             // Reset UI
             currentSessionId = null;
             sessionResults = [];
+            pendingBatches = [];
             resumeSessionOnCompress = false;
             resumedUploadedBytes = 0;
             selectedFiles = [];

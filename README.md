@@ -70,6 +70,7 @@ Environment variables:
 | `min_quality` | 10–95 | `70` |
 | `exif_mode` | `strip`, `camera` | `strip` |
 | `session_id` | Existing session UUID4 (appends batch to session) | New session |
+| `batch_id` | UUID4 idempotency key (replays committed batch results on retry) | None |
 | `batch_mode` | `1` (returns `200` + `session_id` even when a batch has only decode failures) | Off |
 
 Invalid options return `400`. The response includes `session_id` and per-file results with sizes, dimensions, quality, colour profile, metadata handling and `target_met`.

@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 import zipfile
@@ -407,6 +408,135 @@ class MultiBatchUploadTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(zip_resp.get_data())) as zf:
             self.assertEqual(zf.namelist(), ['valid.webp'])
         zip_resp.close()
+
+    def test_cleanup_skips_locked_active_session_and_deletes_when_unlocked(self):
+        r1 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'active.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r1.status_code, 200)
+        session_id = r1.get_json()['session_id']
+
+        upload_path = os.path.join(self.upload_dir, session_id)
+        output_path = os.path.join(self.output_dir, session_id)
+        two_hours_ago = time.time() - 7200
+        os.utime(upload_path, (two_hours_ago, two_hours_ago))
+        os.utime(output_path, (two_hours_ago, two_hours_ago))
+
+        # While an append holds _session_lock, cleanup_old_sessions must not delete it
+        with app_module._session_lock(self.upload_dir, session_id):
+            app_module._last_cleanup_time = -app_module._CLEANUP_INTERVAL_SECONDS
+            app_module.cleanup_old_sessions(max_age_hours=1)
+            self.assertTrue(os.path.isdir(upload_path))
+            self.assertTrue(os.path.isdir(output_path))
+
+        # Once unlocked, cleanup_old_sessions removes both directories cleanly
+        app_module._last_cleanup_time = -app_module._CLEANUP_INTERVAL_SECONDS
+        app_module.cleanup_old_sessions(max_age_hours=1)
+        self.assertFalse(os.path.exists(upload_path))
+        self.assertFalse(os.path.exists(output_path))
+
+        # Appending to the now-expired session returns 404 cleanly
+        late_append = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'session_id': session_id,
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'late.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(late_append.status_code, 404)
+
+    def test_session_used_bytes_excludes_skipped_extensions_and_failed_decodes(self):
+        resp = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'files[]': [
+                    (io.BytesIO(b'x' * 5000), 'ignored.jfif'),
+                    (io.BytesIO(b'corrupt-data'), 'corrupt.jpg'),
+                    (io.BytesIO(self.jpg_bytes), 'valid.jpg'),
+                ],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual(data['processed_count'], 1)
+        self.assertEqual(data['session_used_bytes'], len(self.jpg_bytes))
+
+    def test_retrying_committed_batch_id_replays_without_duplicating_or_exceeding_quota(self):
+        # Set quota to fit exactly 2 images so a duplicate upload of Batch 2 would fail with 413
+        app_module.app.config['MAX_SESSION_BYTES'] = len(self.jpg_bytes) * 2
+
+        r1 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'batch_id': str(uuid.uuid4()),
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'a.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r1.status_code, 200)
+        session_id = r1.get_json()['session_id']
+
+        batch2_id = str(uuid.uuid4())
+        r2 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'session_id': session_id,
+                'batch_id': batch2_id,
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'b.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r2.status_code, 200)
+        d2 = r2.get_json()
+        self.assertEqual(d2['session_used_bytes'], len(self.jpg_bytes) * 2)
+
+        # Simulate network drop after commit: retry exact same batch_id at 100% session quota
+        retry = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'session_id': session_id,
+                'batch_id': batch2_id,
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'b.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(retry.status_code, 200)
+        d_retry = retry.get_json()
+        self.assertEqual(d_retry['results'], d2['results'])
+        self.assertEqual(d_retry['session_used_bytes'], len(self.jpg_bytes) * 2)
+
+        # No duplicate b_1.webp created
+        output_files = sorted(os.listdir(os.path.join(self.output_dir, session_id)))
+        self.assertEqual(output_files, ['a.webp', 'b.webp'])
+
+        # Invalid batch_id is rejected with 400
+        bad_batch = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'session_id': session_id,
+                'batch_id': '../bad',
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'c.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(bad_batch.status_code, 400)
 
 
 if __name__ == '__main__':
