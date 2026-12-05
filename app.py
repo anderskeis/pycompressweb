@@ -23,8 +23,13 @@ from PIL import Image, ImageCms, ImageOps
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover - Windows fallback
+except ImportError:  # pragma: no cover - Windows
     fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
 
 # Configure logging
 LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO').upper()
@@ -188,9 +193,90 @@ def _get_directory_size(path):
     return total
 
 
+_local_file_locks = {}
+_local_file_locks_guard = threading.Lock()
+
+
+def _get_local_file_lock(lock_file_path):
+    """Return an in-process threading.Lock for lock_file_path."""
+    key = os.path.abspath(lock_file_path)
+    with _local_file_locks_guard:
+        lock = _local_file_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _local_file_locks[key] = lock
+        return lock
+
+
+def _drop_local_file_lock(lock_file_path):
+    """Best-effort eviction of an idle in-process lock entry."""
+    key = os.path.abspath(lock_file_path)
+    with _local_file_locks_guard:
+        lock = _local_file_locks.get(key)
+        if lock is not None and not lock.locked():
+            _local_file_locks.pop(key, None)
+
+
+@contextlib.contextmanager
+def _file_lock(lock_file_path, blocking=True):
+    """Cross-platform advisory file lock (in-process thread lock + POSIX flock / Windows msvcrt).
+    Yields True when acquired, or False when blocking=False and currently held."""
+    local_lock = _get_local_file_lock(lock_file_path)
+    if not local_lock.acquire(blocking=blocking):
+        yield False
+        return
+    try:
+        with open(lock_file_path, 'a+b') as lock_file:
+            if fcntl is not None:
+                flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    fcntl.flock(lock_file.fileno(), flags)
+                except BlockingIOError:
+                    yield False
+                    return
+                try:
+                    yield True
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            elif msvcrt is not None:  # pragma: no cover - Windows
+                lock_file.seek(0, os.SEEK_END)
+                if lock_file.tell() == 0:
+                    lock_file.write(b'0')
+                    lock_file.flush()
+                lock_file.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if not blocking:
+                            yield False
+                            return
+                        time.sleep(0.01)
+                try:
+                    yield True
+                finally:
+                    lock_file.seek(0)
+                    try:
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            else:  # pragma: no cover - fallback when neither OS primitive exists
+                yield True
+    finally:
+        local_lock.release()
+
+
 def _locks_dir(upload_folder):
     """Return sibling directory for cross-process session/batch lock files."""
     path = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.locks')
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _batches_dir(upload_folder):
+    """Return sibling directory mapping first-batch IDs to session IDs."""
+    path = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.batches')
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -200,14 +286,57 @@ def _remove_session_locks(upload_folder, session_id):
     locks_dir = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.locks')
     if not os.path.isdir(locks_dir):
         return
-    prefix = f'{session_id}_'
+    prefixes = (f'{session_id}_', f'{session_id}.lease_')
     session_lock_name = f'{session_id}.lock'
-    for entry in os.scandir(locks_dir):
-        if entry.name == session_lock_name or entry.name.startswith(prefix):
+    for entry in list(os.scandir(locks_dir)):
+        if entry.name == session_lock_name or entry.name.startswith(prefixes):
             try:
                 os.remove(entry.path)
             except OSError:
                 pass
+            _drop_local_file_lock(entry.path)
+
+
+def _remove_first_batch_mappings(upload_folder, upload_path):
+    """Best-effort cleanup of first-batch-key -> session mappings for a deleted session."""
+    if not os.path.isdir(upload_path):
+        return
+    batches_dir = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.batches')
+    locks_dir = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.locks')
+    for entry in list(os.scandir(upload_path)):
+        if entry.name.startswith('.batch_') and entry.name.endswith('.json'):
+            bid = entry.name[len('.batch_'):-len('.json')]
+            if is_valid_session_id(bid):
+                for path in (
+                    os.path.join(batches_dir, f'{bid}.json'),
+                    os.path.join(locks_dir, f'first_{bid}.lock'),
+                ):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    _drop_local_file_lock(path)
+
+
+def _find_busy_session_lease(upload_folder, session_id):
+    """Return path of an active (locked) session lease file, or None if idle.
+    Removes stale unlocked lease files left behind by crashed workers."""
+    locks_dir = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.locks')
+    if not os.path.isdir(locks_dir):
+        return None
+    prefix = f'{session_id}.lease_'
+    for entry in list(os.scandir(locks_dir)):
+        if not entry.name.startswith(prefix):
+            continue
+        with _file_lock(entry.path, blocking=False) as acquired:
+            if not acquired:
+                return entry.path
+            try:
+                os.remove(entry.path)
+            except OSError:
+                pass
+        _drop_local_file_lock(entry.path)
+    return None
 
 
 @contextlib.contextmanager
@@ -215,36 +344,64 @@ def _session_lock(upload_folder, session_id, blocking=True):
     """Cross-process advisory lock coordinating session appends and expiry cleanup.
     Yields True when the lock is acquired, or False when blocking=False and busy."""
     lock_file_path = os.path.join(_locks_dir(upload_folder), f'{session_id}.lock')
-    with open(lock_file_path, 'a+') as lock_file:
-        if fcntl is not None:
-            flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
-            try:
-                fcntl.flock(lock_file.fileno(), flags)
-            except BlockingIOError:
-                yield False
-                return
-        try:
-            yield True
-        finally:
-            if fcntl is not None:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    with _file_lock(lock_file_path, blocking=blocking) as acquired:
+        yield acquired
 
 
 @contextlib.contextmanager
 def _batch_lock(upload_folder, session_id, batch_id):
-    """Outer cross-process lock serializing retries of the same batch_id."""
+    """Outer cross-process lock serializing retries of the same (session_id, batch_id)."""
     if not batch_id:
         yield
         return
     lock_file_path = os.path.join(_locks_dir(upload_folder), f'{session_id}_{batch_id}.lock')
-    with open(lock_file_path, 'a+') as lock_file:
-        if fcntl is not None:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    with _file_lock(lock_file_path, blocking=True):
+        yield
+
+
+@contextlib.contextmanager
+def _first_batch_lock(upload_folder, batch_id):
+    """Outermost cross-process lock serializing first-batch session creation/recovery."""
+    if not batch_id:
+        yield
+        return
+    lock_file_path = os.path.join(_locks_dir(upload_folder), f'first_{batch_id}.lock')
+    with _file_lock(lock_file_path, blocking=True):
+        yield
+
+
+def _read_first_batch_session(upload_folder, batch_id):
+    """Return session_id previously created for a first-batch key, if any."""
+    if not batch_id:
+        return None
+    mapping_path = os.path.join(_batches_dir(upload_folder), f'{batch_id}.json')
+    if not os.path.isfile(mapping_path):
+        return None
+    try:
+        with open(mapping_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        sid = data.get('session_id')
+        return sid if is_valid_session_id(sid) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _write_first_batch_session(upload_folder, batch_id, session_id):
+    """Atomically persist first-batch-key -> session_id mapping."""
+    if not batch_id:
+        return
+    batches_dir = _batches_dir(upload_folder)
+    mapping_path = os.path.join(batches_dir, f'{batch_id}.json')
+    fd, tmp_path = tempfile.mkstemp(prefix='.map_tmp_', suffix='.json', dir=batches_dir)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump({'session_id': session_id}, f)
+        os.replace(tmp_path, mapping_path)
+    except OSError:
         try:
-            yield
-        finally:
-            if fcntl is not None:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 def _read_batch_record(upload_path, batch_id):
@@ -618,6 +775,9 @@ def cleanup_old_sessions(max_age_hours=1):
                 if not acquired:
                     # Active upload/append holds the session lock; skip for now
                     continue
+                if _find_busy_session_lease(upload_folder, sid) is not None:
+                    # Active compression/commit holds a session lease; skip
+                    continue
                 upload_path = os.path.join(upload_folder, sid)
                 output_path = os.path.join(output_folder, sid)
                 existing_paths = [p for p in (upload_path, output_path) if os.path.isdir(p)]
@@ -625,6 +785,7 @@ def cleanup_old_sessions(max_age_hours=1):
                     continue
                 latest_mtime = max(datetime.fromtimestamp(os.path.getmtime(p)) for p in existing_paths)
                 if latest_mtime < cutoff:
+                    _remove_first_batch_mappings(upload_folder, upload_path)
                     for path in existing_paths:
                         shutil.rmtree(path, ignore_errors=True)
                         cleaned_count += 1
@@ -712,192 +873,244 @@ def upload_files():
     output_folder = app.config.get('OUTPUT_FOLDER', OUTPUT_FOLDER)
     max_session_bytes = app.config.get('MAX_SESSION_BYTES', MAX_SESSION_BYTES)
 
-    if requested_session_id:
-        if not is_valid_session_id(requested_session_id):
-            logger.warning(f'Invalid session ID in upload: {requested_session_id[:50]}')
-            return jsonify({'error': 'Invalid session ID'}), 400
-        session_id = requested_session_id
-        upload_path = os.path.join(upload_folder, session_id)
-        output_path = os.path.join(output_folder, session_id)
-        if not (os.path.isdir(upload_path) and os.path.isdir(output_path)):
-            logger.warning(f'Upload requested for missing/expired session: {session_id[:8]}')
-            return jsonify({'error': 'Session not found or expired'}), 404
-        created_new_session = False
-    else:
-        session_id = str(uuid.uuid4())
-        upload_path = os.path.join(upload_folder, session_id)
-        output_path = os.path.join(output_folder, session_id)
-        created_new_session = True
+    if requested_session_id and not is_valid_session_id(requested_session_id):
+        logger.warning(f'Invalid session ID in upload: {requested_session_id[:50]}')
+        return jsonify({'error': 'Invalid session ID'}), 400
 
-    valid_files = [f for f in files if f and f.filename and allowed_file(f.filename)]
-    if not valid_files:
+    valid_files = []
+    skipped_results = []
+    for f in files:
+        if not f or not f.filename:
+            continue
+        if allowed_file(f.filename):
+            valid_files.append(f)
+        elif batch_mode:
+            safe_name = secure_filename(f.filename) or f.filename
+            skipped_results.append({
+                'filename': safe_name,
+                'original_filename': f.filename,
+                'success': False,
+                'error': 'Unsupported file type. Use JPG, JPEG, or PNG.',
+            })
+
+    if not valid_files and not batch_mode:
         return jsonify({'error': 'No valid image files were processed'}), 400
 
     incoming_bytes = sum(_get_stream_size(f) for f in valid_files)
-    if created_new_session and incoming_bytes > max_session_bytes:
+
+    # Fast pre-checks before acquiring locks to avoid creating lock files for
+    # bogus session IDs or obviously oversized new sessions.
+    if requested_session_id:
+        pre_upload_path = os.path.join(upload_folder, requested_session_id)
+        pre_output_path = os.path.join(output_folder, requested_session_id)
+        if not (os.path.isdir(pre_upload_path) and os.path.isdir(pre_output_path)):
+            logger.warning(f'Upload requested for missing/expired session: {requested_session_id[:8]}')
+            return jsonify({'error': 'Session not found or expired'}), 404
+    elif incoming_bytes > max_session_bytes:
         logger.warning(f'New session upload exceeded max session size: {incoming_bytes} > {max_session_bytes}')
         return jsonify({
             'error': f'Total session upload size exceeds {_format_bytes_limit(max_session_bytes)} limit.'
         }), 413
 
-    logger.info(
-        f'Upload received: {len(valid_files)} valid files ({incoming_bytes / 1024:.1f}KB), '
-        f'target={target_kb}KB, format={output_format}, max_edge={max_edge or "off"}, '
-        f'max_width={max_width or "off"}, min_quality={min_quality}, exif={exif_mode}, '
-        f'session={session_id[:8]} ({"new" if created_new_session else "append"})'
-    )
-
     _, out_ext = OUTPUT_FORMATS[output_format]
-    compress_jobs = []
+    first_batch_ctx = _first_batch_lock(upload_folder, batch_id) if (not requested_session_id and batch_id) else contextlib.nullcontext()
 
-    # Acquire per-batch lock (outer) before per-session lock (inner) so retries
-    # of a committed or in-flight batch_id replay safely without duplicating work.
-    with _batch_lock(upload_folder, session_id, batch_id):
-        with _session_lock(upload_folder, session_id):
-            if created_new_session:
-                os.makedirs(upload_path, exist_ok=True)
-                os.makedirs(output_path, exist_ok=True)
-                logger.debug(f'Created session {session_id[:8]}')
+    # Strict lock hierarchy: _first_batch_lock -> _batch_lock -> _session_lock -> session lease.
+    with first_batch_ctx:
+        if requested_session_id:
+            session_id = requested_session_id
+            created_new_session = False
+        else:
+            mapped_sid = _read_first_batch_session(upload_folder, batch_id) if batch_id else None
+            if (
+                mapped_sid
+                and os.path.isdir(os.path.join(upload_folder, mapped_sid))
+                and os.path.isdir(os.path.join(output_folder, mapped_sid))
+            ):
+                session_id = mapped_sid
+                created_new_session = False
             else:
-                # Recheck session directories under the lock in case expiry cleanup just ran
-                if not (os.path.isdir(upload_path) and os.path.isdir(output_path)):
-                    logger.warning(f'Session expired before append lock acquired: {session_id[:8]}')
-                    return jsonify({'error': 'Session not found or expired'}), 404
+                session_id = str(uuid.uuid4())
+                created_new_session = True
 
-                cached = _read_batch_record(upload_path, batch_id)
-                if cached is not None:
+        upload_path = os.path.join(upload_folder, session_id)
+        output_path = os.path.join(output_folder, session_id)
+
+        logger.info(
+            f'Upload received: {len(valid_files)} valid files ({incoming_bytes / 1024:.1f}KB), '
+            f'target={target_kb}KB, format={output_format}, max_edge={max_edge or "off"}, '
+            f'max_width={max_width or "off"}, min_quality={min_quality}, exif={exif_mode}, '
+            f'session={session_id[:8]} ({"new" if created_new_session else "append"})'
+        )
+
+        compress_jobs = []
+        with _batch_lock(upload_folder, session_id, batch_id):
+            lease_stack = contextlib.ExitStack()
+            lease_path = None
+            try:
+                with _session_lock(upload_folder, session_id):
+                    if created_new_session:
+                        os.makedirs(upload_path, exist_ok=True)
+                        os.makedirs(output_path, exist_ok=True)
+                        logger.debug(f'Created session {session_id[:8]}')
+                    else:
+                        # Recheck session directories under the lock in case cleanup just ran
+                        if not (os.path.isdir(upload_path) and os.path.isdir(output_path)):
+                            logger.warning(f'Session expired before append lock acquired: {session_id[:8]}')
+                            return jsonify({'error': 'Session not found or expired'}), 404
+
+                        cached = _read_batch_record(upload_path, batch_id)
+                        if cached is not None:
+                            os.utime(upload_path, None)
+                            os.utime(output_path, None)
+                            cached['session_used_bytes'] = _get_directory_size(upload_path)
+                            logger.info(f'Replaying committed batch {batch_id[:8]} for session {session_id[:8]}')
+                            return jsonify(cached)
+
+                    # Refresh timestamps immediately under the lock before writing source files
                     os.utime(upload_path, None)
                     os.utime(output_path, None)
-                    cached['session_used_bytes'] = _get_directory_size(upload_path)
-                    logger.info(f'Replaying committed batch {batch_id[:8]} for session {session_id[:8]}')
-                    return jsonify(cached)
 
-            # Refresh timestamps immediately under the lock before writing source files
-            os.utime(upload_path, None)
-            os.utime(output_path, None)
+                    existing_bytes = _get_directory_size(upload_path)
+                    if existing_bytes + incoming_bytes > max_session_bytes:
+                        logger.warning(
+                            f'Session {session_id[:8]} exceeded max session size: '
+                            f'{existing_bytes + incoming_bytes} > {max_session_bytes}'
+                        )
+                        if created_new_session:
+                            shutil.rmtree(upload_path, ignore_errors=True)
+                            shutil.rmtree(output_path, ignore_errors=True)
+                            _remove_session_locks(upload_folder, session_id)
+                        return jsonify({
+                            'error': f'Total session upload size exceeds {_format_bytes_limit(max_session_bytes)} limit.'
+                        }), 413
 
-            existing_bytes = _get_directory_size(upload_path)
-            if existing_bytes + incoming_bytes > max_session_bytes:
-                logger.warning(
-                    f'Session {session_id[:8]} exceeded max session size: '
-                    f'{existing_bytes + incoming_bytes} > {max_session_bytes}'
-                )
-                if created_new_session:
-                    shutil.rmtree(upload_path, ignore_errors=True)
-                    shutil.rmtree(output_path, ignore_errors=True)
-                    _remove_session_locks(upload_folder, session_id)
-                return jsonify({
-                    'error': f'Total session upload size exceeds {_format_bytes_limit(max_session_bytes)} limit.'
-                }), 413
+                    used_upload_names = {
+                        name for name in os.listdir(upload_path) if not name.startswith('.')
+                    }
+                    used_output_names = {
+                        name for name in os.listdir(output_path) if not name.startswith('.')
+                    }
 
-            used_upload_names = {
-                name for name in os.listdir(upload_path) if not name.startswith('.')
-            }
-            used_output_names = {
-                name for name in os.listdir(output_path) if not name.startswith('.')
-            }
+                    for file in valid_files:
+                        raw_ext = file.filename.rsplit('.', 1)[1].lower()
+                        original_filename = secure_filename(file.filename)
+                        if not original_filename or not allowed_file(original_filename):
+                            original_filename = f'image.{raw_ext}'
 
-            for file in valid_files:
-                raw_ext = file.filename.rsplit('.', 1)[1].lower()
-                original_filename = secure_filename(file.filename)
-                if not original_filename or not allowed_file(original_filename):
-                    original_filename = f'image.{raw_ext}'
+                        base, ext = os.path.splitext(original_filename)
+                        filename = original_filename
+                        out_name = base + out_ext
+                        counter = 1
+                        while filename in used_upload_names or out_name in used_output_names:
+                            filename = f"{base}_{counter}{ext}"
+                            out_name = f"{base}_{counter}{out_ext}"
+                            counter += 1
 
-                base, ext = os.path.splitext(original_filename)
-                filename = original_filename
-                out_name = base + out_ext
-                counter = 1
-                while filename in used_upload_names or out_name in used_output_names:
-                    filename = f"{base}_{counter}{ext}"
-                    out_name = f"{base}_{counter}{out_ext}"
-                    counter += 1
+                        used_upload_names.add(filename)
+                        used_output_names.add(out_name)
 
-                used_upload_names.add(filename)
-                used_output_names.add(out_name)
+                        input_file = os.path.join(upload_path, filename)
+                        output_file = os.path.join(output_path, out_name)
 
-                input_file = os.path.join(upload_path, filename)
-                output_file = os.path.join(output_path, out_name)
+                        file.save(input_file)
+                        # Persist a 0-byte placeholder at output_file while holding the session
+                        # lock so concurrent appends see the reserved destination before compression finishes.
+                        with open(output_file, 'wb'):
+                            pass
+                        compress_jobs.append((input_file, target_kb, output_file, output_format, filename, original_filename))
 
-                file.save(input_file)
-                # Persist a 0-byte placeholder at output_file while holding the session
-                # lock so concurrent appends see the reserved destination before compression finishes.
-                with open(output_file, 'wb'):
-                    pass
-                compress_jobs.append((input_file, target_kb, output_file, output_format, filename, original_filename))
+                    # Acquire an OS-backed activity lease BEFORE releasing _session_lock so neither
+                    # expiry cleanup nor manual cleanup can delete this session during compression.
+                    lease_path = os.path.join(_locks_dir(upload_folder), f'{session_id}.lease_{uuid.uuid4().hex}.lock')
+                    lease_stack.enter_context(_file_lock(lease_path, blocking=True))
 
-            # Refresh folder timestamps again after writes finish
-            os.utime(upload_path, None)
-            os.utime(output_path, None)
+                    # Refresh folder timestamps again after writes finish
+                    os.utime(upload_path, None)
+                    os.utime(output_path, None)
 
-        def _compress_one(job):
-            input_file, t_kb, output_file, out_fmt, filename, original_filename = job
-            out_name = os.path.basename(output_file)
-            temp_fd, temp_output_file = tempfile.mkstemp(
-                prefix='.tmp_out_', suffix=out_ext, dir=upload_path
-            )
-            os.close(temp_fd)
-            try:
-                compression_result = compress_to_target_size(
-                    input_file, t_kb, temp_output_file, out_fmt,
-                    max_edge=max_edge, min_quality=min_quality, exif_mode=exif_mode,
-                    max_width=max_width,
-                )
-                os.replace(temp_output_file, output_file)
-                compression_result['output_filename'] = out_name
-                compression_result['filename'] = out_name
-                compression_result['original_filename'] = original_filename
-                compression_result['success'] = True
-                logger.info(f'Compressed {filename}: {compression_result["original_size_kb"]}KB → {compression_result["final_size_kb"]}KB '
-                            f'({compression_result["final_resolution"]}, quality={compression_result["quality_used"]}, '
-                            f'target_met={compression_result["target_met"]})')
-                return compression_result
-            except Exception as e:
-                logger.error(f'Failed to compress {filename}: {str(e)}')
-                # Clean up uploaded source, temp output, and reserved placeholder on failure
-                for stale_path in (temp_output_file, input_file, output_file):
+                def _compress_one(job):
+                    input_file, t_kb, output_file, out_fmt, filename, original_filename = job
+                    out_name = os.path.basename(output_file)
+                    temp_fd, temp_output_file = tempfile.mkstemp(
+                        prefix='.tmp_out_', suffix=out_ext, dir=upload_path
+                    )
+                    os.close(temp_fd)
                     try:
-                        os.remove(stale_path)
+                        compression_result = compress_to_target_size(
+                            input_file, t_kb, temp_output_file, out_fmt,
+                            max_edge=max_edge, min_quality=min_quality, exif_mode=exif_mode,
+                            max_width=max_width,
+                        )
+                        os.replace(temp_output_file, output_file)
+                        compression_result['output_filename'] = out_name
+                        compression_result['filename'] = out_name
+                        compression_result['original_filename'] = original_filename
+                        compression_result['success'] = True
+                        logger.info(f'Compressed {filename}: {compression_result["original_size_kb"]}KB → {compression_result["final_size_kb"]}KB '
+                                    f'({compression_result["final_resolution"]}, quality={compression_result["quality_used"]}, '
+                                    f'target_met={compression_result["target_met"]})')
+                        return compression_result
+                    except Exception as e:
+                        logger.error(f'Failed to compress {filename}: {str(e)}')
+                        # Clean up uploaded source, temp output, and reserved placeholder on failure
+                        for stale_path in (temp_output_file, input_file, output_file):
+                            try:
+                                os.remove(stale_path)
+                            except OSError:
+                                pass
+                        return {
+                            'filename': filename,
+                            'original_filename': original_filename,
+                            'success': False,
+                            'error': str(e)
+                        }
+
+                # Compress images in parallel using threads (Pillow releases the GIL for C operations)
+                # Cap workers to avoid thread thrashing on high-core-count machines
+                max_workers = min(len(compress_jobs), os.cpu_count() or 2, MAX_WORKERS_CAP)
+                if max_workers > 1:
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        results = list(executor.map(_compress_one, compress_jobs))
+                else:
+                    results = [_compress_one(job) for job in compress_jobs]
+
+                if skipped_results:
+                    results.extend(skipped_results)
+
+                processed_count = sum(1 for r in results if r.get('success'))
+
+                with _session_lock(upload_folder, session_id):
+                    if processed_count == 0 and created_new_session and not batch_mode:
+                        # Legacy single-request callers: cleanup empty session folders and return 400
+                        shutil.rmtree(upload_path, ignore_errors=True)
+                        shutil.rmtree(output_path, ignore_errors=True)
+                        _remove_session_locks(upload_folder, session_id)
+                        return jsonify({'error': 'No valid image files were processed'}), 400
+
+                    session_used_bytes = _get_directory_size(upload_path)
+                    response_payload = {
+                        'session_id': session_id,
+                        'results': results,
+                        'processed_count': processed_count,
+                        'target_kb': target_kb,
+                        'session_used_bytes': session_used_bytes,
+                    }
+
+                    if os.path.isdir(upload_path) and os.path.isdir(output_path):
+                        _write_batch_record(upload_path, batch_id, response_payload)
+                        if created_new_session and batch_id:
+                            _write_first_batch_session(upload_folder, batch_id, session_id)
+                        os.utime(upload_path, None)
+                        os.utime(output_path, None)
+            finally:
+                lease_stack.close()
+                if lease_path:
+                    try:
+                        os.remove(lease_path)
                     except OSError:
                         pass
-                return {
-                    'filename': filename,
-                    'original_filename': original_filename,
-                    'success': False,
-                    'error': str(e)
-                }
-
-        # Compress images in parallel using threads (Pillow releases the GIL for C operations)
-        # Cap workers to avoid thread thrashing on high-core-count machines
-        max_workers = min(len(compress_jobs), os.cpu_count() or 2, MAX_WORKERS_CAP)
-        if max_workers > 1:
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                results = list(executor.map(_compress_one, compress_jobs))
-        else:
-            results = [_compress_one(job) for job in compress_jobs]
-
-        processed_count = sum(1 for r in results if r.get('success'))
-
-        with _session_lock(upload_folder, session_id):
-            if processed_count == 0 and created_new_session and not batch_mode:
-                # Legacy single-request callers: cleanup empty session folders and return 400
-                shutil.rmtree(upload_path, ignore_errors=True)
-                shutil.rmtree(output_path, ignore_errors=True)
-                _remove_session_locks(upload_folder, session_id)
-                return jsonify({'error': 'No valid image files were processed'}), 400
-
-            session_used_bytes = _get_directory_size(upload_path)
-            response_payload = {
-                'session_id': session_id,
-                'results': results,
-                'processed_count': processed_count,
-                'target_kb': target_kb,
-                'session_used_bytes': session_used_bytes,
-            }
-
-            if os.path.isdir(upload_path) and os.path.isdir(output_path):
-                _write_batch_record(upload_path, batch_id, response_payload)
-                os.utime(upload_path, None)
-                os.utime(output_path, None)
+                    _drop_local_file_lock(lease_path)
 
     # Store/append session info (thread-safe)
     with _sessions_lock:
@@ -914,6 +1127,66 @@ def upload_files():
 
     logger.info(f'Session {session_id[:8]}: Processed {processed_count} images in batch successfully')
     return jsonify(response_payload)
+
+
+@app.route('/batch/<batch_id>')
+def get_batch_status(batch_id):
+    """Check whether a batch_id has committed on the server (used to reconcile uncertain retries)."""
+    if not is_valid_session_id(batch_id):
+        return jsonify({'error': 'Invalid batch ID'}), 400
+
+    requested_session_id = (request.args.get('session_id') or '').strip()
+    if requested_session_id and not is_valid_session_id(requested_session_id):
+        return jsonify({'error': 'Invalid session ID'}), 400
+
+    upload_folder = app.config.get('UPLOAD_FOLDER', UPLOAD_FOLDER)
+    output_folder = app.config.get('OUTPUT_FOLDER', OUTPUT_FOLDER)
+
+    if requested_session_id:
+        session_id = requested_session_id
+        upload_path = os.path.join(upload_folder, session_id)
+        output_path = os.path.join(output_folder, session_id)
+        if not (os.path.isdir(upload_path) and os.path.isdir(output_path)):
+            return jsonify({'error': 'Batch not found'}), 404
+        with _batch_lock(upload_folder, session_id, batch_id):
+            with _session_lock(upload_folder, session_id):
+                if not (os.path.isdir(upload_path) and os.path.isdir(output_path)):
+                    return jsonify({'error': 'Batch not found'}), 404
+                cached = _read_batch_record(upload_path, batch_id)
+                if cached is None:
+                    return jsonify({'error': 'Batch not found'}), 404
+                os.utime(upload_path, None)
+                os.utime(output_path, None)
+                cached['session_used_bytes'] = _get_directory_size(upload_path)
+                return jsonify(cached)
+
+    # First-batch lookup without session_id: avoid creating locks for unknown batch IDs
+    batches_dir = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.batches')
+    locks_dir = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.locks')
+    mapping_path = os.path.join(batches_dir, f'{batch_id}.json')
+    first_lock_path = os.path.join(locks_dir, f'first_{batch_id}.lock')
+    if not (os.path.isfile(mapping_path) or os.path.isfile(first_lock_path)):
+        return jsonify({'error': 'Batch not found'}), 404
+
+    with _first_batch_lock(upload_folder, batch_id):
+        session_id = _read_first_batch_session(upload_folder, batch_id)
+        if not session_id:
+            return jsonify({'error': 'Batch not found'}), 404
+        upload_path = os.path.join(upload_folder, session_id)
+        output_path = os.path.join(output_folder, session_id)
+        if not (os.path.isdir(upload_path) and os.path.isdir(output_path)):
+            return jsonify({'error': 'Batch not found'}), 404
+        with _batch_lock(upload_folder, session_id, batch_id):
+            with _session_lock(upload_folder, session_id):
+                if not (os.path.isdir(upload_path) and os.path.isdir(output_path)):
+                    return jsonify({'error': 'Batch not found'}), 404
+                cached = _read_batch_record(upload_path, batch_id)
+                if cached is None:
+                    return jsonify({'error': 'Batch not found'}), 404
+                os.utime(upload_path, None)
+                os.utime(output_path, None)
+                cached['session_used_bytes'] = _get_directory_size(upload_path)
+                return jsonify(cached)
 
 
 @app.route('/download/<session_id>')
@@ -1003,10 +1276,20 @@ def cleanup_session(session_id):
     output_path = os.path.join(output_folder, session_id)
 
     if os.path.exists(upload_path) or os.path.exists(output_path):
-        with _session_lock(upload_folder, session_id):
-            shutil.rmtree(upload_path, ignore_errors=True)
-            shutil.rmtree(output_path, ignore_errors=True)
-            _remove_session_locks(upload_folder, session_id)
+        while True:
+            busy_lease = None
+            with _session_lock(upload_folder, session_id):
+                busy_lease = _find_busy_session_lease(upload_folder, session_id)
+                if busy_lease is None:
+                    _remove_first_batch_mappings(upload_folder, upload_path)
+                    shutil.rmtree(upload_path, ignore_errors=True)
+                    shutil.rmtree(output_path, ignore_errors=True)
+                    _remove_session_locks(upload_folder, session_id)
+                    break
+            # Release _session_lock before waiting so the active append can acquire it to commit
+            if os.path.exists(busy_lease):
+                with _file_lock(busy_lease, blocking=True):
+                    pass
 
     with _sessions_lock:
         if session_id in sessions:

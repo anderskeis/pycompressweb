@@ -538,6 +538,180 @@ class MultiBatchUploadTests(unittest.TestCase):
         )
         self.assertEqual(bad_batch.status_code, 400)
 
+    def test_activity_lease_protects_session_from_expiry_and_manual_cleanup_during_compression(self):
+        init_resp = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'seed.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(init_resp.status_code, 200)
+        session_id = init_resp.get_json()['session_id']
+        upload_path = os.path.join(self.upload_dir, session_id)
+        output_path = os.path.join(self.output_dir, session_id)
+
+        entered_compress = threading.Event()
+        release_compress = threading.Event()
+        real_compress = app_module.compress_to_target_size
+
+        def paused_compress(*args, **kwargs):
+            entered_compress.set()
+            release_compress.wait(timeout=5)
+            return real_compress(*args, **kwargs)
+
+        append_result = []
+        cleanup_done = threading.Event()
+        cleanup_status = []
+
+        def run_append():
+            client = app_module.app.test_client()
+            resp = client.post(
+                '/upload',
+                data={
+                    'target_kb': '100',
+                    'session_id': session_id,
+                    'files[]': [(io.BytesIO(self.jpg_bytes), 'second.jpg')],
+                },
+                content_type='multipart/form-data',
+            )
+            append_result.append((resp.status_code, resp.get_json()))
+
+        def run_manual_cleanup():
+            client = app_module.app.test_client()
+            resp = client.post(f'/cleanup/{session_id}')
+            cleanup_status.append(resp.status_code)
+            cleanup_done.set()
+
+        with mock.patch.object(app_module, 'compress_to_target_size', side_effect=paused_compress):
+            t_append = threading.Thread(target=run_append)
+            t_append.start()
+            self.assertTrue(entered_compress.wait(timeout=5))
+
+            # Even if folder mtimes are expired, cleanup_old_sessions must honor the active lease
+            two_hours_ago = time.time() - 7200
+            os.utime(upload_path, (two_hours_ago, two_hours_ago))
+            os.utime(output_path, (two_hours_ago, two_hours_ago))
+            app_module._last_cleanup_time = -app_module._CLEANUP_INTERVAL_SECONDS
+            app_module.cleanup_old_sessions(max_age_hours=1)
+            self.assertTrue(os.path.isdir(upload_path))
+            self.assertTrue(os.path.isdir(output_path))
+
+            # Manual /cleanup/<session_id> must wait until compression finishes
+            t_cleanup = threading.Thread(target=run_manual_cleanup)
+            t_cleanup.start()
+            self.assertFalse(cleanup_done.wait(timeout=0.15))
+
+            # Release compression: append commits cleanly, then manual cleanup completes
+            release_compress.set()
+            t_append.join(timeout=5)
+            t_cleanup.join(timeout=5)
+
+        self.assertEqual(len(append_result), 1)
+        self.assertEqual(append_result[0][0], 200)
+        self.assertEqual(append_result[0][1]['processed_count'], 1)
+        self.assertEqual(cleanup_status, [200])
+        self.assertFalse(os.path.exists(upload_path))
+        self.assertFalse(os.path.exists(output_path))
+
+    def test_first_batch_retry_without_session_id_recovers_committed_session(self):
+        first_batch_id = str(uuid.uuid4())
+        r1 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'batch_id': first_batch_id,
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'first.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r1.status_code, 200)
+        d1 = r1.get_json()
+        session_id = d1['session_id']
+
+        # Retry exact same first batch WITHOUT session_id (response was lost)
+        retry = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'batch_id': first_batch_id,
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'first.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(retry.status_code, 200)
+        d_retry = retry.get_json()
+        self.assertEqual(d_retry['session_id'], session_id)
+        self.assertEqual(d_retry['results'], d1['results'])
+        # Only a single session directory was created
+        self.assertEqual(os.listdir(self.upload_dir), [session_id])
+
+        # Reconciliation endpoint GET /batch/<batch_id> works both without and with session_id
+        status_no_sid = self.client.get(f'/batch/{first_batch_id}')
+        self.assertEqual(status_no_sid.status_code, 200)
+        self.assertEqual(status_no_sid.get_json()['session_id'], session_id)
+
+        status_with_sid = self.client.get(f'/batch/{first_batch_id}?session_id={session_id}')
+        self.assertEqual(status_with_sid.status_code, 200)
+        self.assertEqual(status_with_sid.get_json()['results'], d1['results'])
+
+        unknown = self.client.get(f'/batch/{uuid.uuid4()}')
+        self.assertEqual(unknown.status_code, 404)
+
+    def test_all_skipped_batch_continues_in_batch_mode_and_returns_400_in_legacy(self):
+        legacy = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'files[]': [(io.BytesIO(b'jfif-bytes'), 'photo.jfif')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(legacy.status_code, 400)
+
+        b1 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'batch_id': str(uuid.uuid4()),
+                'files[]': [(io.BytesIO(b'jfif-bytes'), 'photo.jfif')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(b1.status_code, 200)
+        d1 = b1.get_json()
+        session_id = d1['session_id']
+        self.assertEqual(d1['processed_count'], 0)
+        self.assertEqual(len(d1['results']), 1)
+        self.assertFalse(d1['results'][0]['success'])
+        self.assertEqual(d1['session_used_bytes'], 0)
+
+        b2 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'session_id': session_id,
+                'batch_id': str(uuid.uuid4()),
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'valid.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(b2.status_code, 200)
+        self.assertEqual(b2.get_json()['processed_count'], 1)
+
+    def test_file_lock_mutual_exclusion_without_fcntl(self):
+        lock_path = os.path.join(self.tmp_dir, 'no_fcntl.lock')
+        with mock.patch.object(app_module, 'fcntl', None):
+            with app_module._file_lock(lock_path, blocking=True) as outer:
+                self.assertTrue(outer)
+                with app_module._file_lock(lock_path, blocking=False) as inner:
+                    self.assertFalse(inner)
+
 
 if __name__ == '__main__':
     unittest.main()

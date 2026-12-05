@@ -1463,13 +1463,10 @@
         }
 
         function handleFiles(files) {
-            const validFiles = Array.from(files).filter(file =>
-                file.type === 'image/jpeg' ||
-                file.type === 'image/png' ||
-                file.name.toLowerCase().endsWith('.jpg') ||
-                file.name.toLowerCase().endsWith('.jpeg') ||
-                file.name.toLowerCase().endsWith('.png')
-            );
+            const validFiles = Array.from(files).filter(file => {
+                const name = file.name.toLowerCase();
+                return name.endsWith('.jpg') || name.endsWith('.jpeg') || name.endsWith('.png');
+            });
 
             if (validFiles.length === 0) {
                 showError('Please select JPG, JPEG, or PNG files only.');
@@ -1493,7 +1490,7 @@
             }
 
             selectedFiles = [...selectedFiles, ...validFiles];
-            if (resumeSessionOnCompress && pendingBatches.length > 0) {
+            if (pendingBatches.length > 0) {
                 pendingBatches.push(...buildUploadBatches(validFiles));
             }
             updateFileList();
@@ -1613,10 +1610,80 @@
             totalSizeFill.classList.toggle('warning', isWarning);
         }
 
-        function removeFile(index) {
-            selectedFiles.splice(index, 1);
-            pendingBatches = [];
+        async function reconcileUncertainBatch(batchObj) {
+            const query = (resumeSessionOnCompress && currentSessionId)
+                ? `?session_id=${encodeURIComponent(currentSessionId)}`
+                : '';
+            try {
+                const resp = await fetch(`/batch/${encodeURIComponent(batchObj.batchId)}${query}`);
+                if (resp.ok) {
+                    const data = await resp.json();
+                    return { status: 'committed', data };
+                }
+                if (resp.status === 404) {
+                    return { status: 'uncommitted' };
+                }
+                return { status: 'error' };
+            } catch (_) {
+                return { status: 'error' };
+            }
+        }
+
+        async function removeFile(index) {
+            if (isCompressing) return;
+            const targetFile = selectedFiles[index];
+            if (!targetFile) return;
+
+            if (pendingBatches.length > 0) {
+                const batchIdx = pendingBatches.findIndex(b => b.files.includes(targetFile));
+                if (batchIdx !== -1) {
+                    const batchObj = pendingBatches[batchIdx];
+                    if (batchObj.uncertain) {
+                        const check = await reconcileUncertainBatch(batchObj);
+                        if (check.status === 'committed') {
+                            if (!resumeSessionOnCompress) {
+                                sessionResults = [];
+                            }
+                            currentSessionId = check.data.session_id;
+                            if (Array.isArray(check.data.results)) {
+                                sessionResults.push(...check.data.results);
+                            }
+                            if (typeof check.data.session_used_bytes === 'number') {
+                                resumedUploadedBytes = check.data.session_used_bytes;
+                            }
+                            pendingBatches.splice(batchIdx, 1);
+                            selectedFiles = pendingBatches.flatMap(b => b.files);
+                            resumeSessionOnCompress = pendingBatches.length > 0;
+                            if (!resumeSessionOnCompress) {
+                                resumedUploadedBytes = 0;
+                            }
+                            displayResults({ results: sessionResults });
+                            updateFileList();
+                            showError('That batch already completed on the server — its results have been added below.');
+                            return;
+                        }
+                        if (check.status === 'error') {
+                            showError('Could not verify whether that batch already uploaded. Please retry when connected or click Clear All.');
+                            return;
+                        }
+                    }
+
+                    // Modify only the batch containing the removed file, preserving all other batch IDs
+                    batchObj.files = batchObj.files.filter(f => f !== targetFile);
+                    batchObj.uncertain = false;
+                    if (batchObj.files.length === 0) {
+                        pendingBatches.splice(batchIdx, 1);
+                    } else {
+                        batchObj.batchId = generateUuid();
+                    }
+                }
+                selectedFiles = pendingBatches.flatMap(b => b.files);
+            } else {
+                selectedFiles.splice(index, 1);
+            }
+
             if (selectedFiles.length === 0) {
+                pendingBatches = [];
                 resumeSessionOnCompress = false;
                 resumedUploadedBytes = 0;
             }
@@ -1698,7 +1765,7 @@
                 const exceedsFileCap = currentBatch.length >= BATCH_MAX_FILES;
 
                 if (exceedsTarget || exceedsRequestMax || exceedsFileCap) {
-                    batches.push({ batchId: generateUuid(), files: currentBatch });
+                    batches.push({ batchId: generateUuid(), files: currentBatch, uncertain: false });
                     currentBatch = [];
                     currentBytes = 0;
                 }
@@ -1707,7 +1774,7 @@
             }
 
             if (currentBatch.length > 0) {
-                batches.push({ batchId: generateUuid(), files: currentBatch });
+                batches.push({ batchId: generateUuid(), files: currentBatch, uncertain: false });
             }
             return batches;
         }
@@ -1770,7 +1837,7 @@
             compressBtn.disabled = true;
 
             const resuming = resumeSessionOnCompress && Boolean(currentSessionId);
-            const batches = (resuming && pendingBatches.length > 0)
+            const batches = (pendingBatches.length > 0)
                 ? pendingBatches
                 : buildUploadBatches([...selectedFiles]);
             const filesToProcess = batches.flatMap(b => b.files);
@@ -1872,6 +1939,11 @@
                 }
 
             } catch (error) {
+                const isUncertain = !error.status || error.status >= 500;
+                if (batches[failedBatchIndex]) {
+                    batches[failedBatchIndex].uncertain = isUncertain;
+                }
+
                 if (error.status === 404 && resuming) {
                     currentSessionId = null;
                     sessionResults = [];
@@ -1893,7 +1965,8 @@
                     const totalOverall = sessionResults.length + selectedFiles.length;
                     showError(`Processed ${processedSoFar} of ${totalOverall} files before error: ${error.message}`);
                 } else {
-                    pendingBatches = [];
+                    // Retain pendingBatches (including initial batchId) so retrying Batch 1 recovers if it committed
+                    pendingBatches = batches.slice(failedBatchIndex);
                     showError(error.message);
                 }
             } finally {
