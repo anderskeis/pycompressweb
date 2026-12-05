@@ -1,0 +1,288 @@
+"""Tests for multi-batch session uploads and configurable upload limits.
+
+Run with:  python -m unittest discover -s tests
+"""
+
+import io
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import uuid
+import zipfile
+from unittest import mock
+
+from PIL import Image
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+
+import app as app_module  # noqa: E402
+
+
+def make_test_image_bytes(fmt='JPEG', size=(320, 240), color=(60, 120, 200)):
+    """Create valid encoded image bytes in memory."""
+    mode = 'RGBA' if fmt == 'PNG' else 'RGB'
+    img = Image.new(mode, size, color)
+    for x in range(0, size[0], 8):
+        for y in range(0, size[1], 8):
+            img.putpixel((x, y), ((x * 7) % 256, (y * 13) % 256, ((x + y) * 5) % 256))
+    buf = io.BytesIO()
+    if fmt == 'JPEG':
+        img.save(buf, format='JPEG', quality=92)
+    else:
+        img.save(buf, format='PNG')
+    return buf.getvalue()
+
+
+class EnvConfigTests(unittest.TestCase):
+
+    def test_defaults_are_5gb_session_and_500mb_request(self):
+        self.assertEqual(app_module.DEFAULT_MAX_SESSION_MB, 5120)
+        self.assertEqual(app_module.DEFAULT_MAX_REQUEST_MB, 500)
+
+    def test_parse_positive_int_env(self):
+        with mock.patch.dict(os.environ, {'TEST_LIMIT_MB': '10240'}):
+            self.assertEqual(app_module._parse_positive_int_env('TEST_LIMIT_MB', 5120), 10240)
+
+        with mock.patch.dict(os.environ, {'TEST_LIMIT_MB': ''}):
+            self.assertEqual(app_module._parse_positive_int_env('TEST_LIMIT_MB', 5120), 5120)
+
+        for invalid in ('0', '-50', 'abc'):
+            with self.subTest(invalid=invalid):
+                with mock.patch.dict(os.environ, {'TEST_LIMIT_MB': invalid}):
+                    self.assertEqual(app_module._parse_positive_int_env('TEST_LIMIT_MB', 5120), 5120)
+
+    def test_format_bytes_limit(self):
+        self.assertEqual(app_module._format_bytes_limit(5 * 1024 ** 3), '5 GB')
+        self.assertEqual(app_module._format_bytes_limit(500 * 1024 ** 2), '500 MB')
+        self.assertEqual(app_module._format_bytes_limit(250 * 1024), '250 KB')
+
+
+class MultiBatchUploadTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.jpg_bytes = make_test_image_bytes('JPEG')
+        cls.png_bytes = make_test_image_bytes('PNG')
+
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix='pycompress-limit-test-')
+        self.upload_dir = os.path.join(self.tmp_dir, 'uploads')
+        self.output_dir = os.path.join(self.tmp_dir, 'output')
+        os.makedirs(self.upload_dir, exist_ok=True)
+        os.makedirs(self.output_dir, exist_ok=True)
+
+        self.orig_upload = app_module.app.config['UPLOAD_FOLDER']
+        self.orig_output = app_module.app.config['OUTPUT_FOLDER']
+        self.orig_max_session = app_module.app.config['MAX_SESSION_BYTES']
+        self.orig_max_content = app_module.app.config['MAX_CONTENT_LENGTH']
+
+        app_module.app.config['UPLOAD_FOLDER'] = self.upload_dir
+        app_module.app.config['OUTPUT_FOLDER'] = self.output_dir
+        app_module.app.config['MAX_SESSION_BYTES'] = 5 * 1024 * 1024 * 1024
+        app_module.app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024
+
+        self.client = app_module.app.test_client()
+
+    def tearDown(self):
+        app_module.app.config['UPLOAD_FOLDER'] = self.orig_upload
+        app_module.app.config['OUTPUT_FOLDER'] = self.orig_output
+        app_module.app.config['MAX_SESSION_BYTES'] = self.orig_max_session
+        app_module.app.config['MAX_CONTENT_LENGTH'] = self.orig_max_content
+        app_module.sessions.clear()
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_index_injects_configured_limits(self):
+        app_module.app.config['MAX_SESSION_BYTES'] = 8 * 1024 * 1024 * 1024
+        app_module.app.config['MAX_CONTENT_LENGTH'] = 250 * 1024 * 1024
+        resp = self.client.get('/')
+        self.assertEqual(resp.status_code, 200)
+        html = resp.get_data(as_text=True)
+        self.assertIn(f'const MAX_SESSION_BYTES = {8 * 1024 * 1024 * 1024};', html)
+        self.assertIn(f'const MAX_REQUEST_BYTES = {250 * 1024 * 1024};', html)
+
+    def test_multi_batch_appends_to_same_session_and_zips_all_files(self):
+        # Batch 1 creates the session
+        r1 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'output_format': 'webp',
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'first.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r1.status_code, 200)
+        d1 = r1.get_json()
+        session_id = d1['session_id']
+        self.assertEqual(d1['processed_count'], 1)
+
+        # Simulate Batch 2 landing on a different Gunicorn worker (empty in-memory sessions)
+        app_module.sessions.clear()
+
+        # Batch 2 appends to the existing session
+        r2 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'output_format': 'webp',
+                'session_id': session_id,
+                'files[]': [
+                    (io.BytesIO(self.png_bytes), 'second.png'),
+                    (io.BytesIO(self.jpg_bytes), 'third.jpg'),
+                ],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r2.status_code, 200)
+        d2 = r2.get_json()
+        self.assertEqual(d2['session_id'], session_id)
+        self.assertEqual(d2['processed_count'], 2)
+
+        # Single file downloads work across both batches
+        for fname in ('first.webp', 'second.webp', 'third.webp'):
+            dl = self.client.get(f'/download/{session_id}/{fname}')
+            self.assertEqual(dl.status_code, 200)
+            dl.close()
+
+        # ZIP download includes all 3 compressed images and leaves no temp archive on disk
+        zip_resp = self.client.get(f'/download/{session_id}')
+        self.assertEqual(zip_resp.status_code, 200)
+        zip_bytes = zip_resp.get_data()
+        zip_resp.close()
+
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            self.assertEqual(sorted(zf.namelist()), ['first.webp', 'second.webp', 'third.webp'])
+
+        upload_entries = os.listdir(os.path.join(self.upload_dir, session_id))
+        self.assertFalse(any(name.endswith('.zip') for name in upload_entries))
+
+    def test_cross_batch_and_cross_extension_filename_collisions_resolved(self):
+        # Batch 1 converts photo.png -> photo.jpg
+        r1 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'output_format': 'jpeg',
+                'files[]': [(io.BytesIO(self.png_bytes), 'photo.png')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r1.status_code, 200)
+        d1 = r1.get_json()
+        session_id = d1['session_id']
+        self.assertEqual(d1['results'][0]['filename'], 'photo.jpg')
+
+        # Batch 2 uploads photo.jpg and another photo.png -> photo_1.jpg and photo_2.jpg
+        r2 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'output_format': 'jpeg',
+                'session_id': session_id,
+                'files[]': [
+                    (io.BytesIO(self.jpg_bytes), 'photo.jpg'),
+                    (io.BytesIO(self.png_bytes), 'photo.png'),
+                ],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r2.status_code, 200)
+        d2 = r2.get_json()
+        self.assertEqual([r['filename'] for r in d2['results']], ['photo_1.jpg', 'photo_2.jpg'])
+
+        output_files = sorted(os.listdir(os.path.join(self.output_dir, session_id)))
+        self.assertEqual(output_files, ['photo.jpg', 'photo_1.jpg', 'photo_2.jpg'])
+
+    def test_session_size_limit_enforced_across_batches(self):
+        img_size = len(self.jpg_bytes)
+        # Allow up to 2 images total in a session, reject the 3rd
+        app_module.app.config['MAX_SESSION_BYTES'] = int(img_size * 2.5)
+
+        r1 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'files[]': [
+                    (io.BytesIO(self.jpg_bytes), 'a.jpg'),
+                    (io.BytesIO(self.jpg_bytes), 'b.jpg'),
+                ],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r1.status_code, 200)
+        session_id = r1.get_json()['session_id']
+
+        # Batch 2 pushes cumulative session upload size past MAX_SESSION_BYTES
+        r2 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'session_id': session_id,
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'c.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r2.status_code, 413)
+        self.assertIn('limit', r2.get_json()['error'].lower())
+
+        # Batch 1 outputs are preserved intact
+        output_files = sorted(os.listdir(os.path.join(self.output_dir, session_id)))
+        self.assertEqual(output_files, ['a.webp', 'b.webp'])
+
+    def test_new_session_exceeding_limit_leaves_no_orphan_folders(self):
+        app_module.app.config['MAX_SESSION_BYTES'] = len(self.jpg_bytes) - 1
+
+        resp = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'too_big.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(resp.status_code, 413)
+        self.assertEqual(os.listdir(self.upload_dir), [])
+        self.assertEqual(os.listdir(self.output_dir), [])
+
+    def test_single_request_content_length_limit_returns_413(self):
+        app_module.app.config['MAX_CONTENT_LENGTH'] = 1024  # 1 KB
+        resp = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'oversized_req.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(resp.status_code, 413)
+        self.assertIn('single-request', resp.get_json()['error'])
+
+    def test_invalid_or_missing_session_id_rejected(self):
+        bad_resp = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'session_id': '../evil',
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'a.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(bad_resp.status_code, 400)
+
+        missing_uuid = str(uuid.uuid4())
+        missing_resp = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'session_id': missing_uuid,
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'a.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(missing_resp.status_code, 404)
+
+
+if __name__ == '__main__':
+    unittest.main()

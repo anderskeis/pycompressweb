@@ -13,11 +13,17 @@ import shutil
 import tempfile
 import threading
 import time
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from flask import Flask, render_template, request, jsonify, send_file
 from werkzeug.utils import secure_filename
 from PIL import Image, ImageCms, ImageOps
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None
 
 # Configure logging
 LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO').upper()
@@ -38,11 +44,52 @@ def is_valid_session_id(session_id):
     """Validate session_id is a proper UUID to prevent path traversal attacks."""
     return bool(session_id and UUID_PATTERN.match(session_id))
 
+
+def _parse_positive_int_env(name, default):
+    """Read a positive integer environment variable, falling back to default."""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == '':
+        return default
+    try:
+        value = int(raw)
+        if value > 0:
+            return value
+    except ValueError:
+        pass
+    logger.warning(f'Invalid {name}={raw!r}; using default {default}')
+    return default
+
+
+def _format_bytes_limit(num_bytes):
+    """Format a byte limit cleanly (e.g. 5 GB, 500 MB, 100 KB)."""
+    gb = 1024 ** 3
+    mb = 1024 ** 2
+    kb = 1024
+    if num_bytes >= gb:
+        val = num_bytes / gb
+        return f'{int(val)} GB' if val.is_integer() else f'{val:.2f} GB'
+    if num_bytes >= mb:
+        val = num_bytes / mb
+        return f'{int(val)} MB' if val.is_integer() else f'{val:.1f} MB'
+    if num_bytes >= kb:
+        val = num_bytes / kb
+        return f'{int(val)} KB' if val.is_integer() else f'{val:.1f} KB'
+    return f'{num_bytes} B'
+
+
 # Configuration
 UPLOAD_FOLDER = '/tmp/pycompressweb/uploads'
 OUTPUT_FOLDER = '/tmp/pycompressweb/output'
 ALLOWED_EXTENSIONS = {'jpg', 'jpeg', 'png'}
-MAX_CONTENT_LENGTH = 500 * 1024 * 1024  # 500MB max total upload to handle multiple large files
+DEFAULT_MAX_SESSION_MB = 5120  # 5 GB total upload size per session
+DEFAULT_MAX_REQUEST_MB = 500   # 500 MB max per single HTTP batch request
+MAX_SESSION_MB = _parse_positive_int_env('MAX_SESSION_MB', DEFAULT_MAX_SESSION_MB)
+MAX_REQUEST_MB = min(
+    _parse_positive_int_env('MAX_REQUEST_MB', DEFAULT_MAX_REQUEST_MB),
+    MAX_SESSION_MB,
+)
+MAX_SESSION_BYTES = MAX_SESSION_MB * 1024 * 1024
+MAX_CONTENT_LENGTH = MAX_REQUEST_MB * 1024 * 1024
 MAX_WORKERS_CAP = 8  # Cap thread pool to avoid thread thrashing on high-core machines
 
 # Output formats: form value -> (Pillow format, file extension)
@@ -93,12 +140,18 @@ SRGB_ICC_BYTES = _SRGB_PROFILE.tobytes()
 
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 app.config['OUTPUT_FOLDER'] = OUTPUT_FOLDER
+app.config['MAX_SESSION_BYTES'] = MAX_SESSION_BYTES
 app.config['MAX_CONTENT_LENGTH'] = MAX_CONTENT_LENGTH
+
 
 @app.errorhandler(413)
 def request_entity_too_large(error):
-    """Handle large file uploads gracefully."""
-    return jsonify({'error': 'File too large. Maximum upload size is 500MB.'}), 413
+    """Handle oversized single HTTP request payloads gracefully."""
+    max_req_bytes = app.config.get('MAX_CONTENT_LENGTH', MAX_CONTENT_LENGTH)
+    return jsonify({
+        'error': f'Request too large. Maximum single-request upload size is {_format_bytes_limit(max_req_bytes)}.'
+    }), 413
+
 
 # Store session data (in production, use Redis or similar)
 sessions = {}
@@ -108,6 +161,44 @@ _sessions_lock = threading.Lock()
 def allowed_file(filename):
     """Check if file has allowed extension."""
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+def _get_stream_size(file_storage):
+    """Return byte size of an uploaded FileStorage stream without consuming it."""
+    stream = file_storage.stream
+    pos = stream.tell()
+    stream.seek(0, os.SEEK_END)
+    size = stream.tell()
+    stream.seek(pos)
+    return size
+
+
+def _get_directory_size(path):
+    """Return total size in bytes of uploaded source files in a session directory."""
+    if not os.path.isdir(path):
+        return 0
+    total = 0
+    for entry in os.scandir(path):
+        if entry.is_file() and not entry.name.startswith('.'):
+            try:
+                total += entry.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+@contextlib.contextmanager
+def _session_lock(upload_path):
+    """Cross-process advisory lock on a session directory for safe multi-worker appends."""
+    lock_file_path = os.path.join(upload_path, '.session.lock')
+    with open(lock_file_path, 'a+') as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _parse_int(value, default):
@@ -434,9 +525,11 @@ def cleanup_old_sessions(max_age_hours=1):
     try:
         _last_cleanup_time = now
         cutoff = datetime.now() - timedelta(hours=max_age_hours)
+        upload_folder = app.config.get('UPLOAD_FOLDER', UPLOAD_FOLDER)
+        output_folder = app.config.get('OUTPUT_FOLDER', OUTPUT_FOLDER)
 
         cleaned_count = 0
-        for folder in [UPLOAD_FOLDER, OUTPUT_FOLDER]:
+        for folder in [upload_folder, output_folder]:
             if os.path.exists(folder):
                 for session_id in os.listdir(folder):
                     session_path = os.path.join(folder, session_id)
@@ -465,12 +558,16 @@ def cleanup_old_sessions(max_age_hours=1):
 @app.route('/')
 def index():
     """Render the main upload page."""
-    return render_template('index.html')
+    return render_template(
+        'index.html',
+        max_session_bytes=app.config.get('MAX_SESSION_BYTES', MAX_SESSION_BYTES),
+        max_request_bytes=app.config.get('MAX_CONTENT_LENGTH', MAX_CONTENT_LENGTH),
+    )
 
 
 @app.route('/upload', methods=['POST'])
 def upload_files():
-    """Handle batch file upload and compression."""
+    """Handle batch file upload and compression (supports multi-batch sessions via session_id)."""
     # Cleanup old sessions periodically
     cleanup_old_sessions()
 
@@ -485,6 +582,7 @@ def upload_files():
     max_width = _parse_int(request.form.get('max_width'), default=0)
     min_quality = _parse_int(request.form.get('min_quality'), default=DEFAULT_MIN_QUALITY)
     exif_mode = request.form.get('exif_mode', DEFAULT_EXIF_MODE)
+    requested_session_id = (request.form.get('session_id') or '').strip()
 
     if not target_kb or target_kb <= 0:
         logger.warning(f'Invalid target size requested: {target_kb}')
@@ -511,53 +609,100 @@ def upload_files():
         logger.warning('Upload request with empty file list')
         return jsonify({'error': 'No files selected'}), 400
 
-    logger.info(f'Upload received: {len(files)} files, target={target_kb}KB, format={output_format}, '
-                f'max_edge={max_edge or "off"}, max_width={max_width or "off"}, '
-                f'min_quality={min_quality}, exif={exif_mode}')
+    upload_folder = app.config.get('UPLOAD_FOLDER', UPLOAD_FOLDER)
+    output_folder = app.config.get('OUTPUT_FOLDER', OUTPUT_FOLDER)
+    max_session_bytes = app.config.get('MAX_SESSION_BYTES', MAX_SESSION_BYTES)
 
-    # Create session folders
-    session_id = str(uuid.uuid4())
-    upload_path = os.path.join(UPLOAD_FOLDER, session_id)
-    output_path = os.path.join(OUTPUT_FOLDER, session_id)
-    os.makedirs(upload_path, exist_ok=True)
-    os.makedirs(output_path, exist_ok=True)
-    logger.debug(f'Created session {session_id[:8]}')
+    if requested_session_id:
+        if not is_valid_session_id(requested_session_id):
+            logger.warning(f'Invalid session ID in upload: {requested_session_id[:50]}')
+            return jsonify({'error': 'Invalid session ID'}), 400
+        session_id = requested_session_id
+        upload_path = os.path.join(upload_folder, session_id)
+        output_path = os.path.join(output_folder, session_id)
+        if not (os.path.isdir(upload_path) and os.path.isdir(output_path)):
+            logger.warning(f'Upload requested for missing/expired session: {session_id[:8]}')
+            return jsonify({'error': 'Session not found or expired'}), 404
+        created_new_session = False
+    else:
+        session_id = str(uuid.uuid4())
+        upload_path = os.path.join(upload_folder, session_id)
+        output_path = os.path.join(output_folder, session_id)
+        created_new_session = True
 
-    results = []
-    processed_count = 0
+    valid_files = [f for f in files if f and f.filename and allowed_file(f.filename)]
+    if not valid_files:
+        return jsonify({'error': 'No valid image files were processed'}), 400
+
+    incoming_bytes = sum(_get_stream_size(f) for f in valid_files)
+    if created_new_session and incoming_bytes > max_session_bytes:
+        logger.warning(f'New session upload exceeded max session size: {incoming_bytes} > {max_session_bytes}')
+        return jsonify({
+            'error': f'Total session upload size exceeds {_format_bytes_limit(max_session_bytes)} limit.'
+        }), 413
+
+    logger.info(
+        f'Upload received: {len(valid_files)} valid files ({incoming_bytes / 1024:.1f}KB), '
+        f'target={target_kb}KB, format={output_format}, max_edge={max_edge or "off"}, '
+        f'max_width={max_width or "off"}, min_quality={min_quality}, exif={exif_mode}, '
+        f'session={session_id[:8]} ({"new" if created_new_session else "append"})'
+    )
+
+    if created_new_session:
+        os.makedirs(upload_path, exist_ok=True)
+        os.makedirs(output_path, exist_ok=True)
+        logger.debug(f'Created session {session_id[:8]}')
+
     _, out_ext = OUTPUT_FORMATS[output_format]
-    used_output_names = set()
-
-    # Save all uploaded files first, then compress in parallel
     compress_jobs = []
-    for file in files:
-        if file and file.filename and allowed_file(file.filename):
-            filename = secure_filename(file.filename)
 
-            # Handle duplicate filenames
-            base, ext = os.path.splitext(filename)
+    # Save uploaded files under a per-session lock so multi-batch/multi-worker
+    # quota checks and filename collision resolution are atomic.
+    with _session_lock(upload_path):
+        existing_bytes = _get_directory_size(upload_path)
+        if existing_bytes + incoming_bytes > max_session_bytes:
+            logger.warning(
+                f'Session {session_id[:8]} exceeded max session size: '
+                f'{existing_bytes + incoming_bytes} > {max_session_bytes}'
+            )
+            return jsonify({
+                'error': f'Total session upload size exceeds {_format_bytes_limit(max_session_bytes)} limit.'
+            }), 413
+
+        used_upload_names = {
+            name for name in os.listdir(upload_path) if not name.startswith('.')
+        }
+        used_output_names = {
+            name for name in os.listdir(output_path) if not name.startswith('.')
+        }
+
+        for file in valid_files:
+            raw_ext = file.filename.rsplit('.', 1)[1].lower()
+            original_filename = secure_filename(file.filename)
+            if not original_filename or not allowed_file(original_filename):
+                original_filename = f'image.{raw_ext}'
+
+            base, ext = os.path.splitext(original_filename)
+            filename = original_filename
+            out_name = base + out_ext
             counter = 1
-            original_filename = filename
-            while os.path.exists(os.path.join(upload_path, filename)):
+            while filename in used_upload_names or out_name in used_output_names:
                 filename = f"{base}_{counter}{ext}"
+                out_name = f"{base}_{counter}{out_ext}"
                 counter += 1
 
-            # Output names must be unique too: photo.jpg and photo.png would
-            # both become photo.webp. Resolved here, before parallel work starts.
-            out_base = os.path.splitext(filename)[0]
-            out_name = out_base + out_ext
-            counter = 1
-            while out_name in used_output_names:
-                out_name = f"{out_base}_{counter}{out_ext}"
-                counter += 1
+            used_upload_names.add(filename)
             used_output_names.add(out_name)
 
             input_file = os.path.join(upload_path, filename)
             output_file = os.path.join(output_path, out_name)
 
-            # Save uploaded file
             file.save(input_file)
             compress_jobs.append((input_file, target_kb, output_file, output_format, filename, original_filename))
+
+        # Refresh folder timestamps so active multi-batch sessions don't expire mid-upload
+        os.utime(upload_path, None)
+        os.utime(output_path, None)
 
     def _compress_one(job):
         input_file, t_kb, output_file, out_fmt, filename, original_filename = job
@@ -599,21 +744,26 @@ def upload_files():
 
     processed_count = sum(1 for r in results if r.get('success'))
 
-    if processed_count == 0:
+    if processed_count == 0 and created_new_session:
         # Cleanup empty session folders
         shutil.rmtree(upload_path, ignore_errors=True)
         shutil.rmtree(output_path, ignore_errors=True)
         return jsonify({'error': 'No valid image files were processed'}), 400
 
-    # Store session info (thread-safe)
+    # Store/append session info (thread-safe)
     with _sessions_lock:
-        sessions[session_id] = {
-            'created': datetime.now(),
-            'results': results,
-            'target_kb': target_kb
-        }
+        if not created_new_session and session_id in sessions:
+            sessions[session_id]['created'] = datetime.now()
+            sessions[session_id]['results'].extend(results)
+            sessions[session_id]['target_kb'] = target_kb
+        else:
+            sessions[session_id] = {
+                'created': datetime.now(),
+                'results': list(results),
+                'target_kb': target_kb
+            }
 
-    logger.info(f'Session {session_id[:8]}: Processed {processed_count} images successfully')
+    logger.info(f'Session {session_id[:8]}: Processed {processed_count} images in batch successfully')
     return jsonify({
         'session_id': session_id,
         'results': results,
@@ -630,7 +780,10 @@ def download_zip(session_id):
         logger.warning(f'Invalid session ID attempted: {session_id[:50]}')
         return jsonify({'error': 'Invalid session ID'}), 400
 
-    output_path = os.path.join(OUTPUT_FOLDER, session_id)
+    upload_folder = app.config.get('UPLOAD_FOLDER', UPLOAD_FOLDER)
+    output_folder = app.config.get('OUTPUT_FOLDER', OUTPUT_FOLDER)
+    upload_path = os.path.join(upload_folder, session_id)
+    output_path = os.path.join(output_folder, session_id)
 
     if not os.path.exists(output_path):
         logger.warning(f'Download requested for expired/missing session: {session_id[:8]}')
@@ -638,26 +791,29 @@ def download_zip(session_id):
 
     logger.info(f'ZIP download started for session {session_id[:8]}')
 
-    # Create ZIP on disk to avoid loading entire archive into memory
-    zip_fd, zip_path = tempfile.mkstemp(suffix='.zip', prefix=f'zip_{session_id[:8]}_')
+    # Use an unlinked disk-backed TemporaryFile so the archive never buffers in RAM
+    # and the OS reclaims disk blocks automatically as soon as streaming finishes.
+    os.makedirs(upload_path, exist_ok=True)
+    zip_tmp = tempfile.TemporaryFile(prefix='.archive_', suffix='.zip', dir=upload_path)
     try:
-        with os.fdopen(zip_fd, 'wb') as zip_raw:
-            with zipfile.ZipFile(zip_raw, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-                for filename in sorted(os.listdir(output_path)):
-                    file_path = os.path.join(output_path, filename)
-                    if os.path.isfile(file_path):
-                        zip_file.write(file_path, filename)
+        with zipfile.ZipFile(zip_tmp, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+            for filename in sorted(os.listdir(output_path)):
+                if filename.startswith('.'):
+                    continue
+                file_path = os.path.join(output_path, filename)
+                if os.path.isfile(file_path):
+                    zip_file.write(file_path, filename)
 
+        zip_tmp.seek(0)
         return send_file(
-            zip_path,
+            zip_tmp,
             mimetype='application/zip',
             as_attachment=True,
             download_name=f'compressed_images_{session_id[:8]}.zip'
         )
-    finally:
-        # send_file reads the file during the response; schedule cleanup after
-        # The file will be removed by the OS temp cleanup or next session cleanup
-        pass
+    except Exception:
+        zip_tmp.close()
+        raise
 
 
 @app.route('/download/<session_id>/<filename>')
@@ -673,7 +829,8 @@ def download_single(session_id, filename):
     if not filename:
         return jsonify({'error': 'Invalid filename'}), 400
 
-    output_path = os.path.join(OUTPUT_FOLDER, session_id)
+    output_folder = app.config.get('OUTPUT_FOLDER', OUTPUT_FOLDER)
+    output_path = os.path.join(output_folder, session_id)
     file_path = os.path.join(output_path, filename)
 
     # Ensure the resolved path is within the output directory
@@ -696,8 +853,10 @@ def cleanup_session(session_id):
         logger.warning(f'Invalid session ID in cleanup: {session_id[:50]}')
         return jsonify({'error': 'Invalid session ID'}), 400
 
-    upload_path = os.path.join(UPLOAD_FOLDER, session_id)
-    output_path = os.path.join(OUTPUT_FOLDER, session_id)
+    upload_folder = app.config.get('UPLOAD_FOLDER', UPLOAD_FOLDER)
+    output_folder = app.config.get('OUTPUT_FOLDER', OUTPUT_FOLDER)
+    upload_path = os.path.join(upload_folder, session_id)
+    output_path = os.path.join(output_folder, session_id)
 
     shutil.rmtree(upload_path, ignore_errors=True)
     shutil.rmtree(output_path, ignore_errors=True)
@@ -716,7 +875,10 @@ if __name__ == '__main__':
     os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
     logger.info('Keis ImageCompress starting on http://0.0.0.0:5050')
-    logger.info(f'Log level: {LOG_LEVEL}')
+    logger.info(
+        f'Log level: {LOG_LEVEL}, max session: {_format_bytes_limit(MAX_SESSION_BYTES)}, '
+        f'max request: {_format_bytes_limit(MAX_CONTENT_LENGTH)}'
+    )
 
     # Security: debug=False to prevent interactive debugger exposure
     app.run(host='0.0.0.0', port=5050, debug=False)

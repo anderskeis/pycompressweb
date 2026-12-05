@@ -1267,11 +1267,25 @@
     </div>
 
     <script>
-        // State
+        // State & server-configured limits
         let selectedFiles = [];
-        let fileThumbnails = {};  // Map of file index -> thumbnail data URL
+        let fileThumbnails = new WeakMap();  // File -> thumbnail data URL
+        const fileIds = new WeakMap();       // File -> stable numeric DOM id
+        let nextFileId = 1;
+        const thumbnailQueue = [];
+        const queuedThumbnails = new WeakSet();
+        let activeThumbnailJobs = 0;
+        const MAX_CONCURRENT_THUMBNAILS = 4;
+
         let currentSessionId = null;
-        const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;  // 500MB server limit
+        let isCompressing = false;
+
+        const MAX_SESSION_BYTES = {{ max_session_bytes | default(5368709120) }};
+        const MAX_REQUEST_BYTES = {{ max_request_bytes | default(524288000) }};
+        const MULTIPART_OVERHEAD_BYTES = 64 * 1024;
+        const SINGLE_FILE_MAX_BYTES = Math.max(1024, MAX_REQUEST_BYTES - MULTIPART_OVERHEAD_BYTES);
+        const BATCH_TARGET_BYTES = Math.min(100 * 1024 * 1024, SINGLE_FILE_MAX_BYTES);
+        const BATCH_MAX_FILES = 16;
 
         // DOM Elements
         const dropZone = document.getElementById('dropZone');
@@ -1337,6 +1351,7 @@
 
         fileInput.addEventListener('change', (e) => {
             handleFiles(e.target.files);
+            fileInput.value = '';
         });
 
         // Paste from clipboard support
@@ -1427,6 +1442,15 @@
         });
 
         // Functions
+        function getFileId(file) {
+            let id = fileIds.get(file);
+            if (!id) {
+                id = nextFileId++;
+                fileIds.set(file, id);
+            }
+            return id;
+        }
+
         function handleFiles(files) {
             const validFiles = Array.from(files).filter(file =>
                 file.type === 'image/jpeg' ||
@@ -1441,11 +1465,18 @@
                 return;
             }
 
-            // Check total size against server limit
+            // Ensure no single file exceeds the per-request upload limit
+            const oversizedFile = validFiles.find(file => file.size > SINGLE_FILE_MAX_BYTES);
+            if (oversizedFile) {
+                showError(`"${oversizedFile.name}" (${formatSize(oversizedFile.size)}) exceeds the ${formatLimitSize(MAX_REQUEST_BYTES)} single-file limit.`);
+                return;
+            }
+
+            // Check total size against session limit
             const currentTotal = selectedFiles.reduce((sum, f) => sum + f.size, 0);
             const newTotal = validFiles.reduce((sum, f) => sum + f.size, 0);
-            if (currentTotal + newTotal > MAX_UPLOAD_BYTES) {
-                showError(`Total upload size would exceed 500MB limit. Please remove some files.`);
+            if (currentTotal + newTotal > MAX_SESSION_BYTES) {
+                showError(`Total upload size would exceed ${formatLimitSize(MAX_SESSION_BYTES)} session limit. Please remove some files.`);
                 return;
             }
 
@@ -1454,28 +1485,49 @@
             hideError();
         }
 
-        function generateThumbnail(file, index) {
-            const reader = new FileReader();
-            reader.onload = (e) => {
+        function enqueueThumbnail(file) {
+            if (fileThumbnails.has(file) || queuedThumbnails.has(file)) {
+                return;
+            }
+            queuedThumbnails.add(file);
+            thumbnailQueue.push(file);
+            processThumbnailQueue();
+        }
+
+        function processThumbnailQueue() {
+            while (activeThumbnailJobs < MAX_CONCURRENT_THUMBNAILS && thumbnailQueue.length > 0) {
+                const file = thumbnailQueue.shift();
+                if (!selectedFiles.includes(file)) {
+                    continue;
+                }
+                activeThumbnailJobs++;
+                const objectUrl = URL.createObjectURL(file);
                 const img = new Image();
+                const finish = () => {
+                    URL.revokeObjectURL(objectUrl);
+                    activeThumbnailJobs--;
+                    processThumbnailQueue();
+                };
                 img.onload = () => {
                     const canvas = document.createElement('canvas');
                     const maxDim = 96;
                     const scale = Math.min(maxDim / img.width, maxDim / img.height, 1);
-                    canvas.width = Math.round(img.width * scale);
-                    canvas.height = Math.round(img.height * scale);
+                    canvas.width = Math.max(1, Math.round(img.width * scale));
+                    canvas.height = Math.max(1, Math.round(img.height * scale));
                     const ctx = canvas.getContext('2d');
                     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                    fileThumbnails[index] = canvas.toDataURL('image/jpeg', 0.7);
-                    // Update the thumbnail in the DOM if the file list is rendered
-                    const thumbEl = document.querySelector(`[data-thumb-index="${index}"]`);
+                    const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+                    fileThumbnails.set(file, dataUrl);
+                    const id = getFileId(file);
+                    const thumbEl = document.querySelector(`[data-file-id="${id}"]`);
                     if (thumbEl) {
-                        thumbEl.outerHTML = `<img class="file-thumb" data-thumb-index="${index}" src="${fileThumbnails[index]}" alt="">`;
+                        thumbEl.outerHTML = `<img class="file-thumb" data-file-id="${id}" src="${dataUrl}" alt="">`;
                     }
+                    finish();
                 };
-                img.src = e.target.result;
-            };
-            reader.readAsDataURL(file);
+                img.onerror = finish;
+                img.src = objectUrl;
+            }
         }
 
         function updateFileList() {
@@ -1484,26 +1536,32 @@
                 clearFilesBtn.style.display = 'none';
                 compressBtn.disabled = true;
                 totalSizeBar.classList.remove('visible');
-                fileThumbnails = {};
+                thumbnailQueue.length = 0;
                 return;
             }
 
             fileList.classList.add('visible');
             clearFilesBtn.style.display = 'inline-flex';
             fileCount.textContent = selectedFiles.length;
-            compressBtn.disabled = false;
+            compressBtn.disabled = isCompressing;
 
-            // Generate thumbnails for new files
-            selectedFiles.forEach((file, index) => {
-                if (!fileThumbnails[index]) {
-                    generateThumbnail(file, index);
+            // Queue thumbnails for new files with bounded concurrency
+            selectedFiles.forEach(file => {
+                if (!fileThumbnails.has(file)) {
+                    enqueueThumbnail(file);
                 }
             });
 
             fileItems.innerHTML = selectedFiles.map((file, index) => {
-                const thumbHtml = fileThumbnails[index]
-                    ? `<img class="file-thumb" data-thumb-index="${index}" src="${fileThumbnails[index]}" alt="">`
-                    : `<div class="file-thumb-placeholder" data-thumb-index="${index}">
+                const id = getFileId(file);
+                const cachedThumb = fileThumbnails.get(file);
+                const extLabel = (file.type && file.type.includes('/')
+                    ? file.type.split('/')[1]
+                    : (file.name.split('.').pop() || 'IMG')
+                ).toUpperCase();
+                const thumbHtml = cachedThumb
+                    ? `<img class="file-thumb" data-file-id="${id}" src="${cachedThumb}" alt="">`
+                    : `<div class="file-thumb-placeholder" data-file-id="${id}">
                         <svg class="icon sm" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"></path>
                         </svg>
@@ -1513,7 +1571,7 @@
                     ${thumbHtml}
                     <div class="file-info">
                         <div class="file-name">${escapeHtml(file.name)}</div>
-                        <div class="file-meta">${formatSize(file.size)} • ${file.type.split('/')[1].toUpperCase()}</div>
+                        <div class="file-meta">${formatSize(file.size)} • ${escapeHtml(extLabel)}</div>
                     </div>
                     <button class="file-remove" onclick="removeFile(${index})" title="Remove file">
                         <svg class="icon sm" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1529,11 +1587,11 @@
 
         function updateTotalSizeBar() {
             const totalBytes = selectedFiles.reduce((sum, f) => sum + f.size, 0);
-            const pct = Math.min(100, (totalBytes / MAX_UPLOAD_BYTES) * 100);
-            const isWarning = totalBytes > MAX_UPLOAD_BYTES * 0.9;
+            const pct = Math.min(100, (totalBytes / MAX_SESSION_BYTES) * 100);
+            const isWarning = totalBytes > MAX_SESSION_BYTES * 0.9;
 
             totalSizeBar.classList.add('visible');
-            totalSizeValue.textContent = formatSize(totalBytes);
+            totalSizeValue.textContent = `${formatSize(totalBytes)} / ${formatLimitSize(MAX_SESSION_BYTES)}`;
             totalSizeFill.style.width = pct + '%';
             totalSizeText.classList.toggle('warning', isWarning);
             totalSizeFill.classList.toggle('warning', isWarning);
@@ -1541,20 +1599,14 @@
 
         function removeFile(index) {
             selectedFiles.splice(index, 1);
-            // Rebuild thumbnails map since indices shift
-            const newThumbnails = {};
-            selectedFiles.forEach((file, i) => {
-                // Thumbnails will be regenerated for shifted indices
-                generateThumbnail(file, i);
-            });
-            fileThumbnails = {};
             updateFileList();
         }
 
         function clearAllFiles() {
+            if (isCompressing) return;
             selectedFiles = [];
             fileInput.value = '';
-            fileThumbnails = {};
+            thumbnailQueue.length = 0;
             updateFileList();
             hideError();
         }
@@ -1562,7 +1614,19 @@
         function formatSize(bytes) {
             if (bytes < 1024) return bytes + ' B';
             if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-            return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+            if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+            return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+        }
+
+        function formatLimitSize(bytes) {
+            const gb = 1024 * 1024 * 1024;
+            const mb = 1024 * 1024;
+            if (bytes >= gb) {
+                const val = bytes / gb;
+                return Number.isInteger(val) ? val + ' GB' : val.toFixed(1) + ' GB';
+            }
+            const val = bytes / mb;
+            return Number.isInteger(val) ? val + ' MB' : val.toFixed(1) + ' MB';
         }
 
         function escapeHtml(text) {
@@ -1582,13 +1646,75 @@
 
         function updateProgress(percent, detail) {
             progressBarFill.style.width = percent + '%';
-            if (detail) {
+            if (detail !== undefined) {
                 progressDetail.textContent = detail;
             }
         }
 
+        function buildUploadBatches(files) {
+            const batches = [];
+            let currentBatch = [];
+            let currentBytes = 0;
+
+            for (const file of files) {
+                const exceedsTarget = currentBatch.length > 0 && (currentBytes + file.size > BATCH_TARGET_BYTES);
+                const exceedsRequestMax = currentBatch.length > 0 && (currentBytes + file.size > SINGLE_FILE_MAX_BYTES);
+                const exceedsFileCap = currentBatch.length >= BATCH_MAX_FILES;
+
+                if (exceedsTarget || exceedsRequestMax || exceedsFileCap) {
+                    batches.push(currentBatch);
+                    currentBatch = [];
+                    currentBytes = 0;
+                }
+                currentBatch.push(file);
+                currentBytes += file.size;
+            }
+
+            if (currentBatch.length > 0) {
+                batches.push(currentBatch);
+            }
+            return batches;
+        }
+
+        function uploadBatch(formData, onUploadProgress) {
+            return new Promise((resolve, reject) => {
+                const xhr = new XMLHttpRequest();
+                xhr.open('POST', '/upload');
+
+                xhr.upload.addEventListener('progress', (e) => {
+                    if (e.lengthComputable && onUploadProgress) {
+                        onUploadProgress(e.loaded, e.total);
+                    }
+                });
+
+                xhr.addEventListener('load', () => {
+                    let data = null;
+                    try {
+                        data = JSON.parse(xhr.responseText);
+                    } catch (_) {
+                        // Non-JSON error response
+                    }
+                    if (xhr.status >= 200 && xhr.status < 300 && data) {
+                        resolve(data);
+                    } else {
+                        reject(new Error((data && data.error) || `Compression failed (HTTP ${xhr.status})`));
+                    }
+                });
+
+                xhr.addEventListener('error', () => {
+                    reject(new Error('Network error while uploading batch.'));
+                });
+
+                xhr.addEventListener('abort', () => {
+                    reject(new Error('Upload was cancelled.'));
+                });
+
+                xhr.send(formData);
+            });
+        }
+
         async function compressImages() {
-            if (selectedFiles.length === 0) return;
+            if (isCompressing || selectedFiles.length === 0) return;
 
             const target = parseFloat(targetSize.value);
             if (!target || target <= 0) {
@@ -1602,52 +1728,95 @@
                 return;
             }
 
+            isCompressing = true;
+            compressBtn.disabled = true;
+
+            const filesToProcess = [...selectedFiles];
+            const batches = buildUploadBatches(filesToProcess);
+            const totalFilesCount = filesToProcess.length;
+            const totalBytes = Math.max(1, filesToProcess.reduce((sum, f) => sum + f.size, 0));
+            const outFmt = outputFormat.value;
+            const maxEdgeVal = maxEdge.value;
+            const maxWidthVal = maxWidth.value;
+            const exifModeVal = exifMode.value;
+
+            let completedBytes = 0;
+            let completedFiles = 0;
+            let activeSessionId = null;
+            const aggregatedResults = [];
+
             progressOverlay.classList.add('visible');
-            updateProgress(5, `Uploading ${selectedFiles.length} file${selectedFiles.length > 1 ? 's' : ''}...`);
+            updateProgress(2, `Preparing ${totalFilesCount} file${totalFilesCount > 1 ? 's' : ''}...`);
             hideError();
 
-            const formData = new FormData();
-            selectedFiles.forEach(file => {
-                formData.append('files[]', file);
-            });
-            formData.append('target_kb', target);
-            formData.append('output_format', outputFormat.value);
-            formData.append('max_edge', maxEdge.value);
-            formData.append('max_width', maxWidth.value);
-            formData.append('min_quality', minQ);
-            formData.append('exif_mode', exifMode.value);
-
-            // Simulate upload progress (actual compression happens server-side)
-            updateProgress(15, 'Uploading...');
-
             try {
-                const response = await fetch('/upload', {
-                    method: 'POST',
-                    body: formData
-                });
+                for (let i = 0; i < batches.length; i++) {
+                    const batch = batches[i];
+                    const batchBytes = batch.reduce((sum, f) => sum + f.size, 0);
+                    const batchPrefix = batches.length > 1 ? `Batch ${i + 1} of ${batches.length} • ` : '';
+                    const fileWord = `file${batch.length > 1 ? 's' : ''}`;
 
-                // Upload complete, compression happening
-                updateProgress(50, 'Compressing images...');
+                    const formData = new FormData();
+                    batch.forEach(file => {
+                        formData.append('files[]', file);
+                    });
+                    formData.append('target_kb', target);
+                    formData.append('output_format', outFmt);
+                    formData.append('max_edge', maxEdgeVal);
+                    formData.append('max_width', maxWidthVal);
+                    formData.append('min_quality', minQ);
+                    formData.append('exif_mode', exifModeVal);
+                    if (activeSessionId) {
+                        formData.append('session_id', activeSessionId);
+                    }
 
-                const data = await response.json();
+                    const data = await uploadBatch(formData, (loaded, total) => {
+                        if (loaded < total) {
+                            const effectiveBytes = completedBytes + (batchBytes * (loaded / Math.max(1, total)) * 0.6);
+                            const pct = Math.min(99, Math.max(2, Math.round((effectiveBytes / totalBytes) * 100)));
+                            updateProgress(pct, `${batchPrefix}Uploading ${batch.length} ${fileWord} (${formatSize(loaded)} / ${formatSize(total)})...`);
+                        } else {
+                            const effectiveBytes = completedBytes + (batchBytes * 0.65);
+                            const pct = Math.min(99, Math.max(5, Math.round((effectiveBytes / totalBytes) * 100)));
+                            const doneSuffix = batches.length > 1 ? ` (${completedFiles}/${totalFilesCount} done)` : '';
+                            updateProgress(pct, `${batchPrefix}Compressing ${batch.length} ${fileWord}${doneSuffix}...`);
+                        }
+                    });
 
-                if (!response.ok) {
-                    throw new Error(data.error || 'Compression failed');
+                    activeSessionId = data.session_id;
+                    if (Array.isArray(data.results)) {
+                        aggregatedResults.push(...data.results);
+                    }
+                    completedBytes += batchBytes;
+                    completedFiles += batch.length;
+
+                    const pct = Math.min(99, Math.round((completedBytes / totalBytes) * 100));
+                    updateProgress(pct, `Processed ${completedFiles} of ${totalFilesCount} file${totalFilesCount > 1 ? 's' : ''}...`);
                 }
 
                 updateProgress(100, 'Done!');
-                currentSessionId = data.session_id;
-                displayResults(data);
+                currentSessionId = activeSessionId;
+                displayResults({ results: aggregatedResults });
 
                 // Clear selected files
                 selectedFiles = [];
-                fileThumbnails = {};
+                thumbnailQueue.length = 0;
                 updateFileList();
                 fileInput.value = '';
 
             } catch (error) {
-                showError(error.message);
+                if (completedFiles > 0 && activeSessionId && aggregatedResults.length > 0) {
+                    currentSessionId = activeSessionId;
+                    displayResults({ results: aggregatedResults });
+                    selectedFiles = filesToProcess.slice(completedFiles);
+                    updateFileList();
+                    showError(`Processed ${completedFiles} of ${totalFilesCount} files before error: ${error.message}`);
+                } else {
+                    showError(error.message);
+                }
             } finally {
+                isCompressing = false;
+                compressBtn.disabled = selectedFiles.length === 0;
                 setTimeout(() => {
                     progressOverlay.classList.remove('visible');
                     updateProgress(0, '');
@@ -1741,7 +1910,8 @@
 
         function formatSizeKB(kb) {
             if (kb < 1024) return Math.round(kb) + ' KB';
-            return (kb / 1024).toFixed(2) + ' MB';
+            if (kb < 1024 * 1024) return (kb / 1024).toFixed(2) + ' MB';
+            return (kb / (1024 * 1024)).toFixed(2) + ' GB';
         }
 
         function downloadZip() {
@@ -1750,6 +1920,7 @@
         }
 
         async function startNewSession() {
+            if (isCompressing) return;
             // Cleanup current session on server
             if (currentSessionId) {
                 try {
@@ -1762,7 +1933,8 @@
             // Reset UI
             currentSessionId = null;
             selectedFiles = [];
-            fileThumbnails = {};
+            fileThumbnails = new WeakMap();
+            thumbnailQueue.length = 0;
             fileInput.value = '';
             updateFileList();
             resultsSection.classList.remove('visible');
