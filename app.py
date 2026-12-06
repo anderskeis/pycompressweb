@@ -297,8 +297,20 @@ def _remove_session_locks(upload_folder, session_id):
             _drop_local_file_lock(entry.path)
 
 
-def _remove_first_batch_mappings(upload_folder, upload_path):
-    """Best-effort cleanup of first-batch-key -> session mappings for a deleted session."""
+MAX_FILENAME_BYTES = 255  # Standard POSIX/APFS single path component limit
+
+
+def _truncate_base_for_limit(base, max_ext_bytes, suffix='', limit=MAX_FILENAME_BYTES):
+    """Truncate filename base so base + suffix + ext fits within filesystem byte limit."""
+    budget = max(1, limit - max_ext_bytes - len(suffix.encode('utf-8')))
+    encoded = base.encode('utf-8')
+    if len(encoded) <= budget:
+        return base
+    return encoded[:budget].decode('utf-8', 'ignore') or 'image'
+
+
+def _remove_first_batch_mappings(upload_folder, upload_path, session_id):
+    """Best-effort cleanup of first-batch-key -> session mappings owned by session_id."""
     if not os.path.isdir(upload_path):
         return
     batches_dir = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.batches')
@@ -306,7 +318,7 @@ def _remove_first_batch_mappings(upload_folder, upload_path):
     for entry in list(os.scandir(upload_path)):
         if entry.name.startswith('.batch_') and entry.name.endswith('.json'):
             bid = entry.name[len('.batch_'):-len('.json')]
-            if is_valid_session_id(bid):
+            if is_valid_session_id(bid) and _read_first_batch_session(upload_folder, bid) == session_id:
                 for path in (
                     os.path.join(batches_dir, f'{bid}.json'),
                     os.path.join(locks_dir, f'first_{bid}.lock'),
@@ -785,7 +797,7 @@ def cleanup_old_sessions(max_age_hours=1):
                     continue
                 latest_mtime = max(datetime.fromtimestamp(os.path.getmtime(p)) for p in existing_paths)
                 if latest_mtime < cutoff:
-                    _remove_first_batch_mappings(upload_folder, upload_path)
+                    _remove_first_batch_mappings(upload_folder, upload_path, sid)
                     for path in existing_paths:
                         shutil.rmtree(path, ignore_errors=True)
                         cleaned_count += 1
@@ -992,6 +1004,7 @@ def upload_files():
                         name for name in os.listdir(output_path) if not name.startswith('.')
                     }
 
+                    reservation_errors = []
                     for file in valid_files:
                         raw_ext = file.filename.rsplit('.', 1)[1].lower()
                         original_filename = secure_filename(file.filename)
@@ -999,25 +1012,44 @@ def upload_files():
                             original_filename = f'image.{raw_ext}'
 
                         base, ext = os.path.splitext(original_filename)
-                        filename = original_filename
-                        out_name = base + out_ext
+                        max_ext_bytes = max(len(ext.encode('utf-8')), len(out_ext.encode('utf-8')))
+                        base_0 = _truncate_base_for_limit(base, max_ext_bytes)
+                        filename = f'{base_0}{ext}'
+                        out_name = f'{base_0}{out_ext}'
                         counter = 1
                         while filename in used_upload_names or out_name in used_output_names:
-                            filename = f"{base}_{counter}{ext}"
-                            out_name = f"{base}_{counter}{out_ext}"
+                            suffix = f'_{counter}'
+                            base_n = _truncate_base_for_limit(base, max_ext_bytes, suffix=suffix)
+                            filename = f'{base_n}{suffix}{ext}'
+                            out_name = f'{base_n}{suffix}{out_ext}'
                             counter += 1
-
-                        used_upload_names.add(filename)
-                        used_output_names.add(out_name)
 
                         input_file = os.path.join(upload_path, filename)
                         output_file = os.path.join(output_path, out_name)
 
-                        file.save(input_file)
-                        # Persist a 0-byte placeholder at output_file while holding the session
-                        # lock so concurrent appends see the reserved destination before compression finishes.
-                        with open(output_file, 'wb'):
-                            pass
+                        try:
+                            file.save(input_file)
+                            # Persist a 0-byte placeholder at output_file while holding the session
+                            # lock so concurrent appends see the reserved destination before compression finishes.
+                            with open(output_file, 'wb'):
+                                pass
+                        except OSError as e:
+                            logger.error(f'Failed to stage {filename}: {str(e)}')
+                            for stale_path in (input_file, output_file):
+                                try:
+                                    os.remove(stale_path)
+                                except OSError:
+                                    pass
+                            reservation_errors.append({
+                                'filename': filename,
+                                'original_filename': original_filename,
+                                'success': False,
+                                'error': str(e),
+                            })
+                            continue
+
+                        used_upload_names.add(filename)
+                        used_output_names.add(out_name)
                         compress_jobs.append((input_file, target_kb, output_file, output_format, filename, original_filename))
 
                     # Acquire an OS-backed activity lease BEFORE releasing _session_lock so neither
@@ -1032,11 +1064,12 @@ def upload_files():
                 def _compress_one(job):
                     input_file, t_kb, output_file, out_fmt, filename, original_filename = job
                     out_name = os.path.basename(output_file)
-                    temp_fd, temp_output_file = tempfile.mkstemp(
-                        prefix='.tmp_out_', suffix=out_ext, dir=upload_path
-                    )
-                    os.close(temp_fd)
+                    temp_output_file = None
                     try:
+                        temp_fd, temp_output_file = tempfile.mkstemp(
+                            prefix='.tmp_out_', suffix=out_ext, dir=upload_path
+                        )
+                        os.close(temp_fd)
                         compression_result = compress_to_target_size(
                             input_file, t_kb, temp_output_file, out_fmt,
                             max_edge=max_edge, min_quality=min_quality, exif_mode=exif_mode,
@@ -1053,8 +1086,10 @@ def upload_files():
                         return compression_result
                     except Exception as e:
                         logger.error(f'Failed to compress {filename}: {str(e)}')
-                        # Clean up uploaded source, temp output, and reserved placeholder on failure
+                        # Clean up uploaded source, temp output (if allocated), and reserved placeholder on failure
                         for stale_path in (temp_output_file, input_file, output_file):
+                            if not stale_path:
+                                continue
                             try:
                                 os.remove(stale_path)
                             except OSError:
@@ -1075,6 +1110,8 @@ def upload_files():
                 else:
                     results = [_compress_one(job) for job in compress_jobs]
 
+                if reservation_errors:
+                    results.extend(reservation_errors)
                 if skipped_results:
                     results.extend(skipped_results)
 
@@ -1281,7 +1318,7 @@ def cleanup_session(session_id):
             with _session_lock(upload_folder, session_id):
                 busy_lease = _find_busy_session_lease(upload_folder, session_id)
                 if busy_lease is None:
-                    _remove_first_batch_mappings(upload_folder, upload_path)
+                    _remove_first_batch_mappings(upload_folder, upload_path, session_id)
                     shutil.rmtree(upload_path, ignore_errors=True)
                     shutil.rmtree(output_path, ignore_errors=True)
                     _remove_session_locks(upload_folder, session_id)

@@ -1290,6 +1290,7 @@
         let resumeSessionOnCompress = false;
         let resumedUploadedBytes = 0;
         let isCompressing = false;
+        let isReconciling = false;
 
         const MAX_SESSION_BYTES = {{ max_session_bytes | default(5368709120) }};
         const MAX_REQUEST_BYTES = {{ max_request_bytes | default(524288000) }};
@@ -1630,49 +1631,63 @@
         }
 
         async function removeFile(index) {
-            if (isCompressing) return;
+            if (isCompressing || isReconciling) return;
             const targetFile = selectedFiles[index];
             if (!targetFile) return;
 
             if (pendingBatches.length > 0) {
-                const batchIdx = pendingBatches.findIndex(b => b.files.includes(targetFile));
-                if (batchIdx !== -1) {
-                    const batchObj = pendingBatches[batchIdx];
+                const batchObj = pendingBatches.find(b => b.files.includes(targetFile));
+                if (batchObj) {
+                    const expectedBatchId = batchObj.batchId;
                     if (batchObj.uncertain) {
-                        const check = await reconcileUncertainBatch(batchObj);
-                        if (check.status === 'committed') {
-                            if (!resumeSessionOnCompress) {
-                                sessionResults = [];
+                        isReconciling = true;
+                        try {
+                            const check = await reconcileUncertainBatch(batchObj);
+                            // Revalidate batch identity after await before modifying state
+                            const liveIdx = pendingBatches.indexOf(batchObj);
+                            if (liveIdx === -1 || batchObj.batchId !== expectedBatchId) {
+                                return;
                             }
-                            currentSessionId = check.data.session_id;
-                            if (Array.isArray(check.data.results)) {
-                                sessionResults.push(...check.data.results);
+                            if (check.status === 'committed') {
+                                if (!resumeSessionOnCompress) {
+                                    sessionResults = [];
+                                }
+                                currentSessionId = check.data.session_id;
+                                if (Array.isArray(check.data.results)) {
+                                    sessionResults.push(...check.data.results);
+                                }
+                                if (typeof check.data.session_used_bytes === 'number') {
+                                    resumedUploadedBytes = check.data.session_used_bytes;
+                                }
+                                pendingBatches.splice(liveIdx, 1);
+                                selectedFiles = pendingBatches.flatMap(b => b.files);
+                                resumeSessionOnCompress = pendingBatches.length > 0;
+                                if (!resumeSessionOnCompress) {
+                                    resumedUploadedBytes = 0;
+                                }
+                                displayResults({ results: sessionResults });
+                                updateFileList();
+                                showError('That batch already completed on the server — its results have been added below.');
+                                return;
                             }
-                            if (typeof check.data.session_used_bytes === 'number') {
-                                resumedUploadedBytes = check.data.session_used_bytes;
+                            if (check.status === 'error') {
+                                showError('Could not verify whether that batch already uploaded. Please retry when connected or click Clear All.');
+                                return;
                             }
-                            pendingBatches.splice(batchIdx, 1);
-                            selectedFiles = pendingBatches.flatMap(b => b.files);
-                            resumeSessionOnCompress = pendingBatches.length > 0;
-                            if (!resumeSessionOnCompress) {
-                                resumedUploadedBytes = 0;
-                            }
-                            displayResults({ results: sessionResults });
-                            updateFileList();
-                            showError('That batch already completed on the server — its results have been added below.');
-                            return;
-                        }
-                        if (check.status === 'error') {
-                            showError('Could not verify whether that batch already uploaded. Please retry when connected or click Clear All.');
-                            return;
+                        } finally {
+                            isReconciling = false;
                         }
                     }
 
-                    // Modify only the batch containing the removed file, preserving all other batch IDs
+                    // Revalidate batch identity before mutating only the batch containing targetFile
+                    const liveIdx = pendingBatches.indexOf(batchObj);
+                    if (liveIdx === -1 || batchObj.batchId !== expectedBatchId) {
+                        return;
+                    }
                     batchObj.files = batchObj.files.filter(f => f !== targetFile);
                     batchObj.uncertain = false;
                     if (batchObj.files.length === 0) {
-                        pendingBatches.splice(batchIdx, 1);
+                        pendingBatches.splice(liveIdx, 1);
                     } else {
                         batchObj.batchId = generateUuid();
                     }
@@ -1691,7 +1706,7 @@
         }
 
         function clearAllFiles() {
-            if (isCompressing) return;
+            if (isCompressing || isReconciling) return;
             selectedFiles = [];
             pendingBatches = [];
             resumeSessionOnCompress = false;
@@ -1819,7 +1834,7 @@
         }
 
         async function compressImages() {
-            if (isCompressing || selectedFiles.length === 0) return;
+            if (isCompressing || isReconciling || selectedFiles.length === 0) return;
 
             const target = parseFloat(targetSize.value);
             if (!target || target <= 0) {
@@ -2076,7 +2091,7 @@
         }
 
         async function startNewSession() {
-            if (isCompressing) return;
+            if (isCompressing || isReconciling) return;
             // Cleanup current session on server
             if (currentSessionId) {
                 try {

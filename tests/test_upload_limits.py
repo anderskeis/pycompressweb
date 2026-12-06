@@ -712,6 +712,127 @@ class MultiBatchUploadTests(unittest.TestCase):
                 with app_module._file_lock(lock_path, blocking=False) as inner:
                     self.assertFalse(inner)
 
+    def test_cleanup_does_not_delete_other_sessions_first_batch_mapping(self):
+        shared_batch_id = str(uuid.uuid4())
+        # Session A owns first-batch mapping for shared_batch_id
+        ra = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'batch_id': shared_batch_id,
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'a.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(ra.status_code, 200)
+        session_a = ra.get_json()['session_id']
+
+        # Session B is created independently, then appends reusing shared_batch_id
+        rb1 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'batch_id': str(uuid.uuid4()),
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'b1.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(rb1.status_code, 200)
+        session_b = rb1.get_json()['session_id']
+
+        rb2 = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'session_id': session_b,
+                'batch_id': shared_batch_id,
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'b2.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(rb2.status_code, 200)
+
+        # Cleaning Session B must NOT remove Session A's global first-batch mapping
+        clean_b = self.client.post(f'/cleanup/{session_b}')
+        self.assertEqual(clean_b.status_code, 200)
+
+        # Retrying shared_batch_id without session_id still recovers Session A
+        retry_a = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'batch_id': shared_batch_id,
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'a.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(retry_a.status_code, 200)
+        self.assertEqual(retry_a.get_json()['session_id'], session_a)
+        self.assertEqual(os.listdir(self.upload_dir), [session_a])
+
+    def test_long_255_byte_jpg_name_converted_to_webp_fits_filesystem_limit(self):
+        long_name = ('a' * 251) + '.jpg'  # 255 bytes as .jpg, would be 256 bytes as .webp
+        self.assertEqual(len(long_name.encode('utf-8')), 255)
+
+        resp = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'output_format': 'webp',
+                'files[]': [
+                    (io.BytesIO(self.jpg_bytes), long_name),
+                    (io.BytesIO(self.jpg_bytes), long_name),
+                ],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual(data['processed_count'], 2)
+        names = [r['filename'] for r in data['results']]
+        self.assertEqual(len(set(names)), 2)
+        for name in names:
+            self.assertTrue(name.endswith('.webp'))
+            self.assertLessEqual(len(name.encode('utf-8')), 255)
+
+    def test_mkstemp_failure_is_handled_per_file_and_cleans_up_staged_files(self):
+        real_mkstemp = tempfile.mkstemp
+
+        def failing_tmp_out(*args, **kwargs):
+            if kwargs.get('prefix') == '.tmp_out_':
+                raise OSError('No space left on device')
+            return real_mkstemp(*args, **kwargs)
+
+        with mock.patch.object(app_module.tempfile, 'mkstemp', side_effect=failing_tmp_out):
+            resp = self.client.post(
+                '/upload',
+                data={
+                    'target_kb': '100',
+                    'batch_mode': '1',
+                    'batch_id': str(uuid.uuid4()),
+                    'files[]': [(io.BytesIO(self.jpg_bytes), 'a.jpg')],
+                },
+                content_type='multipart/form-data',
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        session_id = data['session_id']
+        self.assertEqual(data['processed_count'], 0)
+        self.assertFalse(data['results'][0]['success'])
+        self.assertIn('No space left on device', data['results'][0]['error'])
+        self.assertEqual(data['session_used_bytes'], 0)
+        # Source file and reserved output placeholder were both removed
+        self.assertEqual(os.listdir(os.path.join(self.output_dir, session_id)), [])
+        non_hidden_uploads = [
+            f for f in os.listdir(os.path.join(self.upload_dir, session_id)) if not f.startswith('.')
+        ]
+        self.assertEqual(non_hidden_uploads, [])
+
 
 if __name__ == '__main__':
     unittest.main()
