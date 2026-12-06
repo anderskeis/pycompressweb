@@ -833,6 +833,33 @@ class MultiBatchUploadTests(unittest.TestCase):
         ]
         self.assertEqual(non_hidden_uploads, [])
 
+    def test_cleanup_preserves_stable_striped_lock_inodes(self):
+        first_batch_id = str(uuid.uuid4())
+        resp = self.client.post(
+            '/upload',
+            data={
+                'target_kb': '100',
+                'batch_mode': '1',
+                'batch_id': first_batch_id,
+                'files[]': [(io.BytesIO(self.jpg_bytes), 'a.jpg')],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(resp.status_code, 200)
+        session_id = resp.get_json()['session_id']
+
+        first_lock = app_module._stripe_lock_path(self.upload_dir, 'first', first_batch_id)
+        batch_lock = app_module._stripe_lock_path(self.upload_dir, 'batch', f'{session_id}:{first_batch_id}')
+        session_lock = app_module._stripe_lock_path(self.upload_dir, 'session', session_id)
+        inodes_before = {p: os.stat(p).st_ino for p in (first_lock, batch_lock, session_lock)}
+
+        clean = self.client.post(f'/cleanup/{session_id}')
+        self.assertEqual(clean.status_code, 200)
+
+        # All striped lock files still exist with identical inodes (never unlinked)
+        inodes_after = {p: os.stat(p).st_ino for p in (first_lock, batch_lock, session_lock)}
+        self.assertEqual(inodes_before, inodes_after)
+
 
 if __name__ == '__main__':
     unittest.main()

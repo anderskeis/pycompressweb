@@ -8,6 +8,7 @@ import io
 import re
 import json
 import uuid
+import hashlib
 import logging
 import zipfile
 import shutil
@@ -267,11 +268,20 @@ def _file_lock(lock_file_path, blocking=True):
         local_lock.release()
 
 
+LOCK_STRIPE_COUNT = 64  # Fixed striped lock files keep POSIX inodes stable forever
+
+
 def _locks_dir(upload_folder):
     """Return sibling directory for cross-process session/batch lock files."""
     path = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.locks')
     os.makedirs(path, exist_ok=True)
     return path
+
+
+def _stripe_lock_path(upload_folder, namespace, key):
+    """Return a deterministic, never-unlinked striped lock path across worker processes."""
+    stripe = hashlib.blake2b(key.encode('utf-8'), digest_size=1).digest()[0] % LOCK_STRIPE_COUNT
+    return os.path.join(_locks_dir(upload_folder), f'{namespace}_stripe_{stripe:02x}.lock')
 
 
 def _batches_dir(upload_folder):
@@ -282,19 +292,10 @@ def _batches_dir(upload_folder):
 
 
 def _remove_session_locks(upload_folder, session_id):
-    """Best-effort cleanup of lock files associated with a deleted session."""
-    locks_dir = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.locks')
-    if not os.path.isdir(locks_dir):
-        return
-    prefixes = (f'{session_id}_', f'{session_id}.lease_')
-    session_lock_name = f'{session_id}.lock'
-    for entry in list(os.scandir(locks_dir)):
-        if entry.name == session_lock_name or entry.name.startswith(prefixes):
-            try:
-                os.remove(entry.path)
-            except OSError:
-                pass
-            _drop_local_file_lock(entry.path)
+    """Remove any stale unlocked lease files for a deleted session.
+    Striped session/batch/first-batch lock files are intentionally never unlinked so
+    their POSIX inodes remain stable for concurrent holders and waiters."""
+    _find_busy_session_lease(upload_folder, session_id)
 
 
 MAX_FILENAME_BYTES = 255  # Standard POSIX/APFS single path component limit
@@ -314,20 +315,14 @@ def _remove_first_batch_mappings(upload_folder, upload_path, session_id):
     if not os.path.isdir(upload_path):
         return
     batches_dir = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.batches')
-    locks_dir = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.locks')
     for entry in list(os.scandir(upload_path)):
         if entry.name.startswith('.batch_') and entry.name.endswith('.json'):
             bid = entry.name[len('.batch_'):-len('.json')]
             if is_valid_session_id(bid) and _read_first_batch_session(upload_folder, bid) == session_id:
-                for path in (
-                    os.path.join(batches_dir, f'{bid}.json'),
-                    os.path.join(locks_dir, f'first_{bid}.lock'),
-                ):
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
-                    _drop_local_file_lock(path)
+                try:
+                    os.remove(os.path.join(batches_dir, f'{bid}.json'))
+                except OSError:
+                    pass
 
 
 def _find_busy_session_lease(upload_folder, session_id):
@@ -355,7 +350,7 @@ def _find_busy_session_lease(upload_folder, session_id):
 def _session_lock(upload_folder, session_id, blocking=True):
     """Cross-process advisory lock coordinating session appends and expiry cleanup.
     Yields True when the lock is acquired, or False when blocking=False and busy."""
-    lock_file_path = os.path.join(_locks_dir(upload_folder), f'{session_id}.lock')
+    lock_file_path = _stripe_lock_path(upload_folder, 'session', session_id)
     with _file_lock(lock_file_path, blocking=blocking) as acquired:
         yield acquired
 
@@ -366,7 +361,7 @@ def _batch_lock(upload_folder, session_id, batch_id):
     if not batch_id:
         yield
         return
-    lock_file_path = os.path.join(_locks_dir(upload_folder), f'{session_id}_{batch_id}.lock')
+    lock_file_path = _stripe_lock_path(upload_folder, 'batch', f'{session_id}:{batch_id}')
     with _file_lock(lock_file_path, blocking=True):
         yield
 
@@ -377,7 +372,7 @@ def _first_batch_lock(upload_folder, batch_id):
     if not batch_id:
         yield
         return
-    lock_file_path = os.path.join(_locks_dir(upload_folder), f'first_{batch_id}.lock')
+    lock_file_path = _stripe_lock_path(upload_folder, 'first', batch_id)
     with _file_lock(lock_file_path, blocking=True):
         yield
 
@@ -1196,14 +1191,6 @@ def get_batch_status(batch_id):
                 os.utime(output_path, None)
                 cached['session_used_bytes'] = _get_directory_size(upload_path)
                 return jsonify(cached)
-
-    # First-batch lookup without session_id: avoid creating locks for unknown batch IDs
-    batches_dir = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.batches')
-    locks_dir = os.path.join(os.path.dirname(os.path.abspath(upload_folder)), '.locks')
-    mapping_path = os.path.join(batches_dir, f'{batch_id}.json')
-    first_lock_path = os.path.join(locks_dir, f'first_{batch_id}.lock')
-    if not (os.path.isfile(mapping_path) or os.path.isfile(first_lock_path)):
-        return jsonify({'error': 'Batch not found'}), 404
 
     with _first_batch_lock(upload_folder, batch_id):
         session_id = _read_first_batch_session(upload_folder, batch_id)
