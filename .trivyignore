@@ -1,0 +1,25 @@
+# Raw base-image CVEs in python:3.12-alpine@sha256:3ed2b2d6..., as seen by the
+# pre-PR gate before Dockerfile build steps run. Scanned 2026-12-31.
+# All entries below are resolved in the shipped runtime image by
+# `apk upgrade --no-cache` and removing unused `pip`; the built runtime image
+# scans clean (0 fixable MEDIUM/HIGH/CRITICAL CVEs).
+
+# Alpine busybox & sqlite-libs — fixed by `apk upgrade --no-cache`.
+CVE-2026-119586 exp:2027-03-31
+CVE-2026-124747 exp:2027-03-31
+CVE-2026-154739 exp:2027-03-31
+CVE-2026-154740 exp:2027-03-31
+CVE-2026-38753 exp:2027-03-31
+CVE-2026-38755 exp:2027-03-31
+
+# Base-image bundled pip — removed from both /opt/venv and system Python in runtime stage.
+CVE-2025-8869 exp:2027-03-31
+CVE-2026-13346 exp:2027-03-31
+CVE-2026-3219 exp:2027-03-31
+CVE-2026-6357 exp:2027-03-31
+CVE-2026-8643 exp:2027-03-31
+
+# Pillow 13.0.0 (latest release): MEDIUM DoS via integer overflow in PIL.ImageMath
+# division; no upstream fix version published yet. pycompressweb does not import or
+# call PIL.ImageMath. Re-check at expiry or when a patched Pillow release lands.
+CVE-2026-137940 exp:2027-03-31

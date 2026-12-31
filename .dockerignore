@@ -1,0 +1,13 @@
+.git/
+.github/
+.venv/
+__pycache__/
+*.py[cod]
+tests/
+assets/
+*.md
+.env
+.trivyignore
+requirements.in
+requirements-pip.in
+.DS_Store

@@ -1,14 +1,37 @@
 services:
   pycompressweb:
-    # image: anderskeis/pycompressweb:latest
-    build: .  # Uncomment to build locally instead of using Docker Hub image
+    image: ${IMAGE_NAME:-ghcr.io/anderskeis/pycompressweb}:${TAG:-latest}
+    build: .
     ports:
-      - "5050:5050"
+      - "${PORT:-5050}:5050"
     volumes:
       - pycompressweb-data:/tmp/pycompressweb
     environment:
-      - FLASK_ENV=production
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      # Spool multipart uploads on the disk-backed volume rather than the small /tmp tmpfs.
+      - TMPDIR=/tmp/pycompressweb
     restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,uid=1000,gid=1000
+    pids_limit: 256
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5050/', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
 
 volumes:
   pycompressweb-data:

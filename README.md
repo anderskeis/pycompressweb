@@ -16,6 +16,11 @@ docker compose up -d --build
 
 Open **http://localhost:5050**.
 
+**Upgrading from an older root-running image:** The hardened image runs as non-root UID `1000` (`appuser`) with `cap_drop: [ALL]`. Because `pycompressweb-data` only stores ephemeral session uploads/outputs (auto-cleaned after 1 hour), recreate the volume once when upgrading (`docker compose down -v && docker compose up -d`), or migrate ownership in place before starting:
+```bash
+docker run --rm -v pycompressweb_pycompressweb-data:/data alpine chown -R 1000:1000 /data
+```
+
 **Trusted local use only:** there is no authentication or rate limiting. Do not expose the app to the public internet. The included Compose file publishes port 5050 on all host interfaces; restrict access to your trusted network.
 
 ## Use
@@ -79,10 +84,13 @@ Invalid options return `400`. The response includes `session_id` and per-file re
 
 ## Development
 
-Flask, Pillow, vanilla HTML/CSS/JS; the Docker image uses Python 3.11 and Gunicorn.
+Flask, Pillow, vanilla HTML/CSS/JS; the hardened non-root Docker image uses digest-pinned Python 3.12 Alpine, hash-pinned requirements, and Gunicorn, and is built, Trivy-scanned, and published to `ghcr.io/anderskeis/pycompressweb` via GitHub Actions on `main` pushes and Mondays at `04:00 UTC`.
+
+**Security notes:** `.trivyignore` tracks raw base-image CVEs resolved at build time (by `apk upgrade --no-cache` and removing unused `pip`) plus `CVE-2026-137940` (MEDIUM DoS in Pillow 13.0.0 `PIL.ImageMath` division, no upstream fix published yet; `pycompressweb` does not use `ImageMath`), all with expiry dates. The CI Trivy gate fails on any fixable `MEDIUM`/`HIGH`/`CRITICAL` CVE in the built image before pushing to GHCR.
 
 ```bash
-pip install -r requirements.txt
+pip install --require-hashes -r requirements-pip.txt
+pip install --require-hashes -r requirements.txt
 python -m unittest discover -s tests
 python app.py
 ```
