@@ -46,7 +46,8 @@ COPY --chown=1000:1000 templates/ templates/
 
 ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    TMPDIR="/tmp/pycompressweb"
 
 USER 1000:1000
 

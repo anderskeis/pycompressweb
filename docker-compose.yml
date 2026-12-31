@@ -8,6 +8,8 @@ services:
       - pycompressweb-data:/tmp/pycompressweb
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      # Spool multipart uploads on the disk-backed volume rather than the small /tmp tmpfs.
+      - TMPDIR=/tmp/pycompressweb
     restart: unless-stopped
     init: true
     read_only: true

@@ -16,6 +16,11 @@ docker compose up -d --build
 
 Open **http://localhost:5050**.
 
+**Upgrading from an older root-running image:** The hardened image runs as non-root UID `1000` (`appuser`) with `cap_drop: [ALL]`. Because `pycompressweb-data` only stores ephemeral session uploads/outputs (auto-cleaned after 1 hour), recreate the volume once when upgrading (`docker compose down -v && docker compose up -d`), or migrate ownership in place before starting:
+```bash
+docker run --rm -v pycompressweb_pycompressweb-data:/data alpine chown -R 1000:1000 /data
+```
+
 **Trusted local use only:** there is no authentication or rate limiting. Do not expose the app to the public internet. The included Compose file publishes port 5050 on all host interfaces; restrict access to your trusted network.
 
 ## Use
