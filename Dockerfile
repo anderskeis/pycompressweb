@@ -1,6 +1,6 @@
 # Multi-stage build with digest-pinned Python 3.12 Alpine, patched via
 # `apk upgrade --no-cache` so Alpine security fixes land on every rebuild.
-FROM python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc AS builder
+FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b AS builder
 
 # hadolint ignore=DL3018
 RUN apk upgrade --no-cache && \
@@ -19,7 +19,7 @@ RUN /opt/venv/bin/pip install --no-cache-dir --require-hashes -r requirements-pi
     /opt/venv/bin/pip install --no-cache-dir --require-hashes -r requirements.txt && \
     /opt/venv/bin/pip uninstall -y pip
 
-FROM python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
+FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b
 
 # Patch Alpine runtime packages and remove unused base pip so no pip CVEs ship.
 # hadolint ignore=DL3018
